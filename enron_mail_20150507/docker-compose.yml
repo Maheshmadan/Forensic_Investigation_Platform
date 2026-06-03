@@ -1,0 +1,69 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: ediscovery-postgres
+    environment:
+      POSTGRES_USER: ${DB_USER:-postgres}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-postgres}
+      POSTGRES_DB: ${DB_NAME:-forensic_data}
+    ports:
+      - "${DB_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-postgres} -d ${DB_NAME:-forensic_data}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  mlflow:
+    image: ghcr.io/mlflow/mlflow:v2.17.2
+    container_name: ediscovery-mlflow
+    command: >
+      mlflow server
+      --host 0.0.0.0
+      --port 5000
+      --backend-store-uri sqlite:////mlflow/mlflow.db
+      --artifacts-destination /mlflow/artifacts
+    ports:
+      - "5000:5000"
+    volumes:
+      - mlflow_data:/mlflow
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: ediscovery-api
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mlflow:
+        condition: service_started
+    environment:
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_NAME: ${DB_NAME:-forensic_data}
+      DB_USER: ${DB_USER:-postgres}
+      DB_PASSWORD: ${DB_PASSWORD:-postgres}
+      RAG_LLM_MODE: ${RAG_LLM_MODE:-none}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      MLFLOW_DISABLED: "0"
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      MLFLOW_EXPERIMENT: ediscovery
+    ports:
+      - "8000:8000"
+    volumes:
+      # Mount large CSV data artifacts at runtime (excluded from the image).
+      - ./effective_body.csv:/app/effective_body.csv:ro
+      - ./message_table.csv:/app/message_table.csv:ro
+      - ./participants.csv:/app/participants.csv:ro
+      - ./threads.csv:/app/threads.csv:ro
+      - ./message_participants.csv:/app/message_participants.csv:ro
+    command: >
+      sh -c "python bootstrap.py --schema &&
+             uvicorn server:app --host 0.0.0.0 --port 8000"
+
+volumes:
+  postgres_data:
+  mlflow_data:

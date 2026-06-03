@@ -1,0 +1,122 @@
+# Module 5.7 tunable parameters
+
+investigation_context: |
+  This investigation concerns alleged corporate misconduct at Enron Corporation,
+  including financial misreporting, off-balance-sheet partnerships, insider trading,
+  document destruction, and communications about earnings, SPEs, mark-to-market
+  accounting, and regulatory scrutiny during 2000-2002.
+
+  Classify as Irrelevant if the content relates to routine financial market commentary,
+  external investment solicitations (broker newsletters, conference invites), or general
+  business correspondence unrelated to Enron's internal operations or the alleged misconduct.
+
+# Enron-investigation terms. Omit bare generic tokens (market, rates, commission, SEC, investigation).
+allegation_keywords:
+  # Accounting / fraud (specific)
+  - mark-to-market manipulation
+  - mark-to-market
+  - special purpose entity
+  - special purpose
+  - off-balance-sheet
+  - off balance sheet
+  - earnings restatement
+  - financial misstatement
+  - earnings management
+  - conceal losses
+  - related party transaction
+  - prepay transaction
+  - round-trip trade
+  - round trip trade
+  - fraud
+  - misstatement
+  - manipulate earnings
+  - restatement
+  # California energy / regulatory (Enron-specific — not bare "commission" or "market")
+  - california energy crisis
+  - direct access
+  - suspend direct access
+  - public utilities commission
+  - ferc manipulation
+  - energy trading california
+  - power crisis california
+  # People / events
+  - arthur andersen
+  - document shredding
+  - shred documents
+  - destroy documents
+  - whistleblower
+  - sherron watkins
+  - andrew fastow
+  - jeff skilling
+  - ken lay
+  - enron bankruptcy
+  - ljm partnership
+  - raptor entity
+  - sec investigation enron
+  - insider trading enron
+
+# Minimum keyword_score to queue message for Groq (below = Irrelevant, no LLM)
+keyword_llm_min_score: 0.3
+
+# If true: keyword_score==0 never calls Groq (fast). API ingest runs full triage pipeline.
+keyword_prefilter_before_llm: true
+
+key_persons:
+  - ken.lay@enron.com
+  - jeff.skilling@enron.com
+  - andrew.fastow@enron.com
+  - sherron.watkins@enron.com
+  - Lay, Kenneth
+  - Skilling, Jeffrey
+  - Fastow, Andrew
+  - Watkins, Sherron
+
+incident_date_start: "2001-10-01"
+incident_date_end: "2002-02-01"
+
+faiss_top_k: 10
+vector_similarity_threshold: 0.75
+text_overlap_threshold: 0.60
+small_dataset_thread_threshold: 5000
+normalize_thread_vectors: true
+similarity_backend: auto
+text_overlap_method: jaccard
+
+llm_max_tokens: 256
+llm_temperature: 0.1
+
+# LangChain tool-calling agent for relevancy (default true; set TRIAGE_USE_LANGCHAIN_AGENT=0 to use plain Groq prompt)
+relevancy_use_langchain_agent: true
+relevancy_agent_max_iterations: 4
+
+# Groq — set GROQ_API_KEY in project .env
+groq_model: "llama-3.1-8b-instant"
+groq_request_delay_sec: 2.0
+groq_batch_size: 2
+groq_timeout_sec: 60
+llm_commit_batch_size: 50
+
+priority_combine_method: weighted_sum
+priority_weights:
+  keyword_score: 0.35
+  key_person_flag: 0.25
+  time_proximity_score: 0.25
+  frequency_anomaly_score: 0.15
+
+time_decay_sigma_days: 90
+frequency_zscore_cap: 3.0
+keyword_min_length: 3
+
+# Frequency anomaly: require enough sender history before scoring
+min_baseline_emails: 5
+min_active_days_for_frequency: 7
+# Skip frequency anomaly for one-line forwards/replies (sender burst still applies to substantive mail)
+frequency_min_body_words: 15
+
+project_root: "C:\\Users\\Mahesh A Madan\\Downloads\\enron_mail_20150507"
+effective_body_csv: "effective_body.csv"
+
+db_host: "127.0.0.1"
+db_port: "5432"  # forensic_data — localhost only (not Docker)
+db_name: "forensic_data"
+db_user: "postgres"

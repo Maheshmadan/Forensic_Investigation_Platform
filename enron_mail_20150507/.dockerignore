@@ -1,0 +1,24 @@
+.git
+venv/
+.venv/
+__pycache__/
+*.pyc
+mlruns/
+mlartifacts/
+enron_data/
+attachment_data/
+maildir/
+data_extraction/pipeline_output/
+*.jsonl
+demo/graphs/*.html
+logs/
+*.log
+# Large CSV data artifacts (mount as a volume instead of baking into the image)
+data_extraction_normalized.csv
+data_extraction_normalized.json
+effective_body.csv
+effective_body_subset.csv
+mmmmm.csv
+message_table.csv
+data/entities.csv
+data/events.csv
