@@ -1,81 +1,87 @@
-"""FastAPI middleware: one MLflow parent run per API request."""
-
-from __future__ import annotations
+"""Middleware for API request tracking."""
 
 import logging
-import re
-from typing import Callable
+import time
 
-from starlette.requests import Request
-from starlette.responses import Response
+from observability.context import (
+    RequestContext,
+    clear_request_context,
+    new_request_id,
+    set_request_context,
+)
+from observability.tracker import get_tracker
 
-from observability.metrics import numeric_metrics
-from observability.mlflow_manager import get_manager
-from observability.tracing import RequestContext, clear_request_context, new_request_id, set_request_context
-
-log = logging.getLogger(__name__)
-
-_SKIP_PREFIXES = ("/docs", "/redoc", "/openapi.json")
-_SKIP_EXACT = {"/health", "/favicon.ico"}
-
-_CASE_PATH_RE = re.compile(r"/(?:cases|timeline)/([^/]+)")
+log = logging.getLogger("observability.middleware")
 
 
-def api_name_from_request(request: Request) -> str:
+async def mlflow_api_middleware(request, call_next):
+    # get or create request id from header
+    request_id = request.headers.get("x-request-id")
+    if not request_id:
+        request_id = new_request_id()
+
+    method = request.method
     route = request.scope.get("route")
-    if route and getattr(route, "path", None):
-        path = route.path.strip("/").replace("/", "_").replace("{", "").replace("}", "")
-        return path or "root"
-    return request.url.path.strip("/").replace("/", "_") or "root"
+    if route:
+        path_str = route.path
+    else:
+        path_str = request.url.path
 
+    api_name = path_str.strip("/").replace("/", "_")
+    if not api_name:
+        api_name = "root"
 
-def extract_case_id(path: str) -> str | None:
-    m = _CASE_PATH_RE.search(path)
-    return m.group(1) if m else None
-
-
-async def mlflow_api_middleware(request: Request, call_next: Callable) -> Response:
-    path = request.url.path
-    if path in _SKIP_EXACT or any(path.startswith(p) for p in _SKIP_PREFIXES):
-        return await call_next(request)
-
-    request_id = request.headers.get("X-Request-Id") or new_request_id()
-    user_id = request.headers.get("X-User-Id")
-    ingest_run_id = request.headers.get("X-Ingest-Run-Id")
-    case_id = request.query_params.get("case_id") or extract_case_id(path)
-    api_name = api_name_from_request(request)
+    case_id = request.query_params.get("case_id")
+    user_id = request.headers.get("x-user-id")
 
     ctx = RequestContext(
         request_id=request_id,
-        api_name=api_name,
-        method=request.method,
-        path=path,
+        method=method,
+        path=path_str,
         case_id=case_id,
         user_id=user_id,
-        ingest_run_id=ingest_run_id,
     )
     set_request_context(ctx)
 
-    mgr = get_manager()
+    tracker = get_tracker()
+    start_time = time.perf_counter()
     status_code = 500
+
     try:
-        with mgr.api_run(
+        query_string = str(request.url.query)
+        if len(query_string) > 200:
+            query_string = query_string[:200]
+
+        with tracker.api_run(
             api_name,
-            request_id=request_id,
-            method=request.method,
-            path=path,
-            case_id=case_id,
-            user_id=user_id,
-            params={"ingest_run_id": ingest_run_id} if ingest_run_id else None,
+            method=method,
+            path=path_str,
+            params={
+                "request_id": request_id,
+                "query_string": query_string,
+            },
         ) as metrics:
             response = await call_next(request)
             status_code = response.status_code
             metrics["http_status_code"] = float(status_code)
+
+            end_time = time.perf_counter()
+            elapsed = round(end_time - start_time, 4)
+            metrics["response_time_sec"] = elapsed
+
             if status_code >= 400:
-                mgr._set_tags({"status": "failed", "error_message": f"HTTP {status_code}"})
+                tracker._set_tags({"status": "failed", "error_type": f"HTTP_{status_code}"})
+                metrics["api_error"] = 1.0
+            else:
+                tracker._set_tags({"status": "success"})
+                metrics["api_success"] = 1.0
+
             return response
     except Exception as exc:
-        log.exception("API request failed: %s %s", request.method, path)
+        error_msg = str(exc)
+        if len(error_msg) > 500:
+            error_msg = error_msg[:500]
+        tracker._set_tags({"status": "exception", "error_message": error_msg})
         raise
     finally:
         clear_request_context()

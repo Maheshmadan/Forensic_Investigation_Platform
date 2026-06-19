@@ -85,8 +85,7 @@ text_overlap_method: jaccard
 llm_max_tokens: 256
 llm_temperature: 0.1
 
-# LangChain tool-calling agent for relevancy (default true; set TRIAGE_USE_LANGCHAIN_AGENT=0 to use plain Groq prompt)
-relevancy_use_langchain_agent: true
+# LangChain tool-calling agent for relevancy (Groq via langchain-groq)
 relevancy_agent_max_iterations: 4
 
 # Groq — set GROQ_API_KEY in project .env
@@ -113,10 +112,4 @@ min_active_days_for_frequency: 7
 # Skip frequency anomaly for one-line forwards/replies (sender burst still applies to substantive mail)
 frequency_min_body_words: 15
 
-project_root: "C:\\Users\\Mahesh A Madan\\Downloads\\enron_mail_20150507"
 effective_body_csv: "effective_body.csv"
-
-db_host: "127.0.0.1"
-db_port: "5432"  # forensic_data — localhost only (not Docker)
-db_name: "forensic_data"
-db_user: "postgres"

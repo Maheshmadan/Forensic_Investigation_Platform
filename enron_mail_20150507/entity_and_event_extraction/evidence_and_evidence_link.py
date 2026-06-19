@@ -1,10 +1,7 @@
 
-from __future__ import annotations
-
 import json
 import re
 from datetime import timezone
-from typing import Any
 
 import pandas as pd
 from dateutil import parser as _dateutil_parser
@@ -19,7 +16,7 @@ from .pipeline_helpers import (
 
 MAX_TEXT_CHARS = 6000
 
-EVENT_TAXONOMY: dict[str, dict[str, Any]] = {
+EVENT_TAXONOMY = {
     "Approval": {
         "patterns": [
             r"\b(?:I|we)\s+approve\b",
@@ -101,11 +98,11 @@ _EVENT_QUICK_CHECK = re.compile(
 )
 
 
-def row_needs_event_scan(text: str) -> bool:
+def row_needs_event_scan(text):
     return bool(_EVENT_QUICK_CHECK.search(text))
 
 
-def _parse_event_date_from_text(text: str) -> str | None:
+def _parse_event_date_from_text(text):
     patterns = [
         r"\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2},?\s+\d{4}\b",
         r"\b\d{1,2}/\d{1,2}/\d{2,4}\b",
@@ -124,7 +121,7 @@ def _parse_event_date_from_text(text: str) -> str | None:
     return None
 
 
-def _who_from_row(row) -> str:
+def _who_from_row(row):
     sender = safe_str(row.get("sender_name")) or safe_str(row.get("from_email"))
     receiver = safe_str(row.get("receiver_names")) or safe_str(row.get("to_email"))
     if sender and receiver:
@@ -132,27 +129,34 @@ def _who_from_row(row) -> str:
     return sender or receiver or "Unknown party"
 
 
-def _entity_names(entity_ids: list[str], entities_by_id: dict[str, dict]) -> list[str]:
+def _entity_names(entity_ids, entities_by_id):
     names = []
     for eid in entity_ids:
         ent = entities_by_id.get(eid)
         if ent:
             names.append(ent.get("normalized_value") or ent.get("raw_value", ""))
-    return [n for n in names if n][:6]
+    result = []
+    for n in names:
+        if n:
+            result.append(n)
+    return result[:6]
 
 
 def build_template_description(
-    event_type: str,
-    snippet: str,
+    event_type,
+    snippet,
     row,
-    event_id: str,
-    message_id: str,
-    entity_names: list[str],
-) -> str:
+    event_id,
+    message_id,
+    entity_names,
+):
     """Fallback readable sentence when Groq is unavailable."""
     who = _who_from_row(row)
     when = safe_str(row.get("date_utc")) or "unknown date"
-    who_entities = ", ".join(entity_names[:3]) if entity_names else who
+    if entity_names:
+        who_entities = ", ".join(entity_names[:3])
+    else:
+        who_entities = who
     action = snippet[:180].strip().rstrip(".")
     return (
         f"On {when}, {who_entities} — {event_type.lower()}: {action}. "
@@ -163,23 +167,23 @@ def build_template_description(
 class EventExtractor:
     """Keyword-based event detection with negation filtering."""
 
-    def __init__(self) -> None:
-        self.taxonomy = {
-            event_type: {
-                "patterns": [
-                    re.compile(p, re.IGNORECASE | re.DOTALL) for p in cfg["patterns"]
-                ],
+    def __init__(self):
+        self.taxonomy = {}
+        for event_type, cfg in EVENT_TAXONOMY.items():
+            patterns = []
+            for p in cfg["patterns"]:
+                patterns.append(re.compile(p, re.IGNORECASE | re.DOTALL))
+            self.taxonomy[event_type] = {
+                "patterns": patterns,
                 "base_confidence": cfg["base_confidence"],
             }
-            for event_type, cfg in EVENT_TAXONOMY.items()
-        }
 
-    def extract(self, text: str) -> list[dict[str, Any]]:
+    def extract(self, text):
         text = str(text or "")[:MAX_TEXT_CHARS]
         if not text.strip():
             return []
 
-        events: list[dict[str, Any]] = []
+        events = []
         sentences = split_sentences(text)
 
         for event_type, config in self.taxonomy.items():
@@ -201,10 +205,13 @@ class EventExtractor:
             if not best_match:
                 continue
 
-            snippet = next(
-                (s for s in sentences if best_kw.lower() in s.lower()),
-                text[:400],
-            )
+            snippet = text[:400]
+            best_kw_lower = best_kw.lower()
+            for s in sentences:
+                if best_kw_lower in s.lower():
+                    snippet = s
+                    break
+
             conf = config["base_confidence"]
             if negation:
                 conf = max(0.2, conf - 0.35)
@@ -224,28 +231,34 @@ class EventExtractor:
 class EventDescriptionService:
     """Stage 2: Groq confirmation + description (sequential, rate-limited)."""
 
-    def __init__(self, groq: GroqClient | None = None, use_groq: bool = True) -> None:
+    def __init__(self, groq=None, use_groq=True):
         if use_groq:
-            self.groq = groq or GroqClient()
+            if groq:
+                self.groq = groq
+            else:
+                self.groq = GroqClient()
         else:
-            self.groq = None  # type: ignore[assignment]
+            self.groq = None
 
     def confirm_and_describe(
         self,
-        event_type: str,
-        text: str,
-        snippet: str,
+        event_type,
+        text,
+        snippet,
         row,
-        event_id: str,
-        message_id: str,
-        entity_names: list[str],
-    ) -> tuple[bool, str, float]:
+        event_id,
+        message_id,
+        entity_names,
+    ):
         """
         Returns (accepted, description, confidence).
         """
         who = _who_from_row(row)
         when = safe_str(row.get("date_utc"))
-        entities_str = ", ".join(entity_names) if entity_names else "none extracted"
+        if entity_names:
+            entities_str = ", ".join(entity_names)
+        else:
+            entities_str = "none extracted"
 
         if not self.groq or not self.groq.available:
             desc = build_template_description(
@@ -283,30 +296,34 @@ class EventDescriptionService:
 
 
 def extract_events_for_message(
-    text: str,
+    text,
     row,
-    entity_rows: list[dict],
-    entity_ids: list[str],
-    body_used: str,
-    extracted_at: str,
-    id_gen: IdGenerator,
-    extractor: EventExtractor | None = None,
-    describer: EventDescriptionService | None = None,
-) -> list[dict[str, Any]]:
+    entity_rows,
+    entity_ids,
+    body_used,
+    extracted_at,
+    id_gen,
+    extractor=None,
+    describer=None,
+):
     """Extract events for one message; link entity_ids from same pass."""
-    extractor = extractor or EventExtractor()
-    describer = describer or EventDescriptionService()
+    if not extractor:
+        extractor = EventExtractor()
+    if not describer:
+        describer = EventDescriptionService()
 
     message_id = safe_str(row.get("message_id"))
     thread_id = safe_str(row.get("thread_id"))
     if not text.strip() or not row_needs_event_scan(text):
         return []
 
-    entities_by_id = {e["entity_id"]: e for e in entity_rows}
+    entities_by_id = {}
+    for e in entity_rows:
+        entities_by_id[e["entity_id"]] = e
     entity_names = _entity_names(entity_ids, entities_by_id)
 
     msg_date = safe_str(row.get("date_utc"))
-    events_out: list[dict] = []
+    events_out = []
 
     for e in extractor.extract(text):
         if e.get("negation_detected"):
@@ -315,7 +332,12 @@ def extract_events_for_message(
         event_id = id_gen.next_event()
         explicit_ts = _parse_event_date_from_text(e["summary"])
         inferred = explicit_ts is None
-        event_ts = explicit_ts or msg_date or ""
+        if explicit_ts:
+            event_ts = explicit_ts
+        elif msg_date:
+            event_ts = msg_date
+        else:
+            event_ts = ""
 
         accepted, description, conf = describer.confirm_and_describe(
             e["event_type"],

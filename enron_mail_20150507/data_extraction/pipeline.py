@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 import json
 import logging
 import os
@@ -7,10 +5,8 @@ import shutil
 import tempfile
 import time
 import zipfile
-from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
 
 import pandas as pd
 
@@ -23,19 +19,31 @@ from data_extraction.folder_extraction import (
 
 logger = logging.getLogger(__name__)
 
-@dataclass
-class PipelinePaths:
-    output_dir: Path
-    maildir: Path
-    master_jsonl: Path
-    dedup_report: Path
-    deduped_jsonl: Path
-    normalized_csv: Path
-    normalized_json: Path
-    run_summary: Path
-    zip_extract_dir: Optional[Path] = None
 
-    def managed_outputs(self) -> list[Path]:
+class PipelinePaths:
+    def __init__(
+        self,
+        output_dir,
+        maildir,
+        master_jsonl,
+        dedup_report,
+        deduped_jsonl,
+        normalized_csv,
+        normalized_json,
+        run_summary,
+        zip_extract_dir=None,
+    ):
+        self.output_dir = output_dir
+        self.maildir = maildir
+        self.master_jsonl = master_jsonl
+        self.dedup_report = dedup_report
+        self.deduped_jsonl = deduped_jsonl
+        self.normalized_csv = normalized_csv
+        self.normalized_json = normalized_json
+        self.run_summary = run_summary
+        self.zip_extract_dir = zip_extract_dir
+
+    def managed_outputs(self):
         """Files removed or overwritten at the start of each run."""
         return [
             self.master_jsonl,
@@ -47,47 +55,69 @@ class PipelinePaths:
         ]
 
 
-@dataclass
 class PipelineConfig:
     """Configuration for a full extraction + normalization run."""
 
-    input_folder: Optional[str] = None
-    zip_file: Optional[str] = None
-    output_dir: Optional[str] = None
-    run_dedup: bool = True
-    detect_near_duplicates: bool = False
-    target_mailboxes: Optional[list[str]] = None
-    allowed_top_folders: Optional[dict[str, str]] = None
-    keep_zip_extract: bool = False
-    zip_extract_dir: Optional[str] = None
+    def __init__(
+        self,
+        input_folder=None,
+        zip_file=None,
+        output_dir=None,
+        run_dedup=True,
+        detect_near_duplicates=False,
+        target_mailboxes=None,
+        allowed_top_folders=None,
+        keep_zip_extract=False,
+        zip_extract_dir=None,
+    ):
+        self.input_folder = input_folder
+        self.zip_file = zip_file
+        self.output_dir = output_dir
+        self.run_dedup = run_dedup
+        self.detect_near_duplicates = detect_near_duplicates
+        self.target_mailboxes = target_mailboxes
+        self.allowed_top_folders = allowed_top_folders
+        self.keep_zip_extract = keep_zip_extract
+        self.zip_extract_dir = zip_extract_dir
 
-    def validate(self) -> None:
+    def validate(self):
         has_folder = bool(self.input_folder and str(self.input_folder).strip())
         has_zip = bool(self.zip_file and str(self.zip_file).strip())
         if has_folder == has_zip:
             raise ValueError("Provide exactly one of input_folder or zip_file.")
 
 
-@dataclass
 class PipelineResult:
     """Outcome of run_pipeline; serializable for APIs."""
 
-    success: bool
-    maildir: str
-    output_dir: str
-    extraction_stats: dict[str, Any] = field(default_factory=dict)
-    normalized_row_count: int = 0
-    paths: dict[str, str] = field(default_factory=dict)
-    errors: list[str] = field(default_factory=list)
-    started_at: str = ""
-    finished_at: str = ""
-    duration_seconds: float = 0.0
-    normalized_df: Any = None
+    def __init__(self, success, maildir, output_dir):
+        self.success = success
+        self.maildir = maildir
+        self.output_dir = output_dir
+        self.extraction_stats = {}
+        self.normalized_row_count = 0
+        self.paths = {}
+        self.errors = []
+        self.started_at = ""
+        self.finished_at = ""
+        self.duration_seconds = 0.0
+        self.normalized_df = None
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self):
         """JSON-safe summary (excludes in-memory DataFrame)."""
-        d = asdict(self)
-        df = d.pop("normalized_df", None)
+        d = {
+            "success": self.success,
+            "maildir": self.maildir,
+            "output_dir": self.output_dir,
+            "extraction_stats": self.extraction_stats,
+            "normalized_row_count": self.normalized_row_count,
+            "paths": self.paths,
+            "errors": self.errors,
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+            "duration_seconds": self.duration_seconds,
+        }
+        df = self.normalized_df
         if df is not None:
             try:
                 d["normalized_row_count"] = int(len(df))
@@ -96,37 +126,65 @@ class PipelineResult:
         return d
 
 
-def _utc_now_iso() -> str:
+def _utc_now_iso():
     return datetime.now(timezone.utc).isoformat()
 
 
-def default_output_dir(base: Optional[Path] = None) -> Path:
-    base = base or Path(__file__).resolve().parents[1] / "data_extraction" / "pipeline_output"
+def default_output_dir(base=None):
+    if base is None:
+        base = Path(__file__).resolve().parents[1] / "data_extraction" / "pipeline_output"
     return base
 
 
-def resolve_output_dir(config: PipelineConfig) -> Path:
+def resolve_output_dir(config):
     if config.output_dir:
         return Path(config.output_dir).expanduser().resolve()
     return default_output_dir()
 
 
-def find_maildir_root(search_root: Path, allowed: dict[str, str]) -> Path:
-    search_root = search_root.resolve()
-    allowed_lower = {k.lower() for k in allowed}
+def build_paths(config, maildir, zip_extract_dir=None):
+    output_dir = resolve_output_dir(config)
+    output_dir.mkdir(parents=True, exist_ok=True)
 
-    def folder_names(path: Path) -> set[str]:
+    return PipelinePaths(
+        output_dir=output_dir,
+        maildir=maildir,
+        master_jsonl=output_dir / "master_emails.jsonl",
+        dedup_report=output_dir / "dedup_report.json",
+        deduped_jsonl=output_dir / "deduped_emails.jsonl",
+        normalized_csv=output_dir / "normalized_emails.csv",
+        normalized_json=output_dir / "normalized_emails.json",
+        run_summary=output_dir / "run_summary.json",
+        zip_extract_dir=zip_extract_dir,
+    )
+
+
+def find_maildir_root(search_root, allowed):
+    search_root = search_root.resolve()
+    allowed_lower = set()
+    for k in allowed:
+        allowed_lower.add(k.lower())
+
+    def folder_names(path):
         try:
-            return {d.name.lower() for d in path.iterdir() if d.is_dir()}
+            names = set()
+            for d in path.iterdir():
+                if d.is_dir():
+                    names.add(d.name.lower())
+            return names
         except OSError:
             return set()
 
-    def is_mailbox_dir(path: Path) -> bool:
+    def is_mailbox_dir(path):
         if not path.exists():
             return False
         if is_flat_numbered_mailbox(path):
             return True
-        return bool(folder_names(path) & allowed_lower)
+        names = folder_names(path)
+        overlap = names & allowed_lower
+        if overlap:
+            return True
+        return False
 
     if is_flat_numbered_mailbox(search_root):
         logger.info("Detected flat numbered mailbox: %s", search_root)
@@ -136,10 +194,10 @@ def find_maildir_root(search_root: Path, allowed: dict[str, str]) -> Path:
         logger.info("Detected single-mailbox input: %s", search_root)
         return search_root
 
-    mailbox_children = [
-        p for p in sorted(search_root.iterdir())
-        if is_mailbox_dir(p)
-    ]
+    mailbox_children = []
+    for p in sorted(search_root.iterdir()):
+        if is_mailbox_dir(p):
+            mailbox_children.append(p)
     if mailbox_children:
         logger.info(
             "Detected multi-mailbox input: %s (%d mailboxes, e.g. %s)",
@@ -152,18 +210,21 @@ def find_maildir_root(search_root: Path, allowed: dict[str, str]) -> Path:
     for child in sorted(search_root.iterdir()):
         if not child.is_dir():
             continue
-        nested = [p for p in child.iterdir() if is_mailbox_dir(p)]
+        nested = []
+        for p in child.iterdir():
+            if is_mailbox_dir(p):
+                nested.append(p)
         if nested:
             logger.info("Detected multi-mailbox input under: %s", child)
             return child
 
     raise FileNotFoundError(
-        f"No mailbox data found under {search_root}. "
-        f"Expected inbox/sent/... subfolders, or Enron-style message files (1., 2., ...)."
+        "No mailbox data found under " + str(search_root) + ". "
+        "Expected inbox/sent/... subfolders, or Enron-style message files (1., 2., ...)."
     )
 
 
-def extract_zip(zip_path: Path, dest_dir: Path) -> Path:
+def extract_zip(zip_path, dest_dir):
     dest_dir.mkdir(parents=True, exist_ok=True)
     logger.info("Extracting ZIP %s to %s", zip_path, dest_dir)
     with zipfile.ZipFile(zip_path, "r") as zf:
@@ -171,22 +232,25 @@ def extract_zip(zip_path: Path, dest_dir: Path) -> Path:
     return dest_dir
 
 
-def prepare_maildir(config: PipelineConfig) -> tuple[Path, Optional[Path]]:
+def prepare_maildir(config):
     """Resolve maildir from folder or ZIP. Returns (maildir, zip_extract_dir)."""
     config.validate()
-    allowed = config.allowed_top_folders or DEFAULT_ALLOWED_TOP_FOLDERS
+    if config.allowed_top_folders:
+        allowed = config.allowed_top_folders
+    else:
+        allowed = DEFAULT_ALLOWED_TOP_FOLDERS
 
     if config.input_folder:
         root = Path(config.input_folder).expanduser().resolve()
         if not root.is_dir():
-            raise FileNotFoundError(f"Input folder not found: {root}")
+            raise FileNotFoundError("Input folder not found: " + str(root))
         maildir = find_maildir_root(root, allowed)
         logger.info("Using maildir from folder input: %s", maildir)
         return maildir, None
 
     zip_path = Path(config.zip_file).expanduser().resolve()
     if not zip_path.is_file():
-        raise FileNotFoundError(f"ZIP file not found: {zip_path}")
+        raise FileNotFoundError("ZIP file not found: " + str(zip_path))
 
     cleanup_extract = False
     if config.zip_extract_dir:
@@ -212,16 +276,19 @@ def prepare_maildir(config: PipelineConfig) -> tuple[Path, Optional[Path]]:
         raise
 
 
-def clear_stale_outputs(paths: PipelinePaths) -> None:
+def clear_stale_outputs(paths):
     for path in paths.managed_outputs():
         if path.exists():
             logger.info("Removing stale output: %s", path)
             path.unlink()
 
 
-def run_extraction(paths: PipelinePaths, config: PipelineConfig) -> dict[str, Any]:
+def run_extraction(paths, config):
     logger.info("Starting extraction on %s", paths.maildir)
-    allowed = config.allowed_top_folders or DEFAULT_ALLOWED_TOP_FOLDERS
+    if config.allowed_top_folders:
+        allowed = config.allowed_top_folders
+    else:
+        allowed = DEFAULT_ALLOWED_TOP_FOLDERS
     stats = process_maildir(
         maildir=str(paths.maildir),
         master_jsonl=str(paths.master_jsonl),
@@ -239,9 +306,9 @@ def run_extraction(paths: PipelinePaths, config: PipelineConfig) -> dict[str, An
     return stats
 
 
-def run_normalization(paths: PipelinePaths, config: PipelineConfig) -> tuple[int, pd.DataFrame]:
+def run_normalization(paths, config):
     if not paths.master_jsonl.is_file():
-        raise FileNotFoundError(f"Extraction output missing: {paths.master_jsonl}")
+        raise FileNotFoundError("Extraction output missing: " + str(paths.master_jsonl))
 
     logger.info("Normalization started: %s", paths.master_jsonl)
     df = normalize_emails(
@@ -249,7 +316,8 @@ def run_normalization(paths: PipelinePaths, config: PipelineConfig) -> tuple[int
         detect_near_duplicates=config.detect_near_duplicates,
     )
     row_count = len(df)
-    if os.getenv("PIPELINE_WRITE_ARTIFACTS", "0").strip().lower() in ("1", "true", "yes"):
+    env_val = os.getenv("PIPELINE_WRITE_ARTIFACTS", "0").strip().lower()
+    if env_val in ("1", "true", "yes"):
         df.to_csv(paths.normalized_csv, index=False)
         df.to_json(paths.normalized_json, orient="records", indent=2, date_format="iso")
         logger.info("Wrote debug artifacts to %s", paths.normalized_csv)
@@ -257,7 +325,7 @@ def run_normalization(paths: PipelinePaths, config: PipelineConfig) -> tuple[int
     return row_count, df
 
 
-def _cleanup_zip_extract(paths: PipelinePaths, config: PipelineConfig) -> None:
+def _cleanup_zip_extract(paths, config):
     if not paths.zip_extract_dir or not paths.zip_extract_dir.exists():
         return
     if config.keep_zip_extract or config.zip_extract_dir:
@@ -266,15 +334,15 @@ def _cleanup_zip_extract(paths: PipelinePaths, config: PipelineConfig) -> None:
     shutil.rmtree(paths.zip_extract_dir, ignore_errors=True)
 
 
-def run_pipeline(config: PipelineConfig) -> PipelineResult:
+def run_pipeline(config):
     """Execute full ETL: extract then normalize. Primary API entry point."""
     result = PipelineResult(
         success=False,
         maildir="",
         output_dir="",
-        started_at=_utc_now_iso(),
     )
-    paths: Optional[PipelinePaths] = None
+    result.started_at = _utc_now_iso()
+    paths = None
     t0 = time.perf_counter()
 
     try:

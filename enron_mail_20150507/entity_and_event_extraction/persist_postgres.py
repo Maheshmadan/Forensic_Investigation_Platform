@@ -5,8 +5,6 @@ Staging CSVs under data/ are used only during extraction load — downstream mod
 must read from PostgreSQL through the database layer and timeline extraction API.
 """
 
-from __future__ import annotations
-
 import logging
 import sys
 from pathlib import Path
@@ -19,32 +17,30 @@ log = logging.getLogger(__name__)
 
 
 def persist_entity_outputs(
-    data_dir: Path | None = None,
-    *,
-    skip_entities: bool = False,
-    full_entities: bool = False,
-    entity_max_rows: int | None = None,
-) -> dict[str, int]:
+    data_dir=None,
+    skip_entities=False,
+    full_entities=False,
+    entity_max_rows=None,
+):
     """Load all entity pipeline CSVs from data_dir into forensic_data."""
-    from database import get_connection, init_schema, table_counts
+    from utils.database import get_connection, init_schema, table_counts
+    from database_setup import ensure_entity_tables
     import nlp.load_to_db as ldb
-    import tools.setup_entity_tables as setup
 
-    data_dir = Path(data_dir or ROOT / "data")
+    if data_dir is None:
+        data_dir = ROOT / "data"
+    else:
+        data_dir = Path(data_dir)
+
     if not data_dir.exists():
-        raise FileNotFoundError(f"Entity data folder not found: {data_dir}")
+        raise FileNotFoundError("Entity data folder not found: " + str(data_dir))
 
     ldb.ENTITY_DATA_DIR = data_dir
     conn = get_connection()
-    counts: dict[str, int] = {}
+    counts = {}
     try:
         init_schema(conn)
-        with conn.cursor() as cur:
-            for stmt in setup.SQL.split(";"):
-                s = stmt.strip()
-                if s:
-                    cur.execute(s)
-        conn.commit()
+        ensure_entity_tables(conn)
 
         counts["cases"] = ldb.load_cases(conn, data_dir / "cases.csv")
         counts["events"] = ldb.load_events(
@@ -64,12 +60,16 @@ def persist_entity_outputs(
             max_rows = entity_max_rows
             if max_rows is None and not full_entities:
                 max_rows = 500_000
-            chunk = 5000 if full_entities else 50_000
+            if full_entities:
+                chunk = 5000
+                max_rows = None
+            else:
+                chunk = 50_000
             counts["entities"] = ldb.load_entities(
                 conn,
                 data_dir / "entities.csv",
                 chunk_size=chunk,
-                max_rows=None if full_entities else max_rows,
+                max_rows=max_rows,
             )
 
         counts["citation_messages"] = ldb.sync_evidence_messages_from_postgres(conn)

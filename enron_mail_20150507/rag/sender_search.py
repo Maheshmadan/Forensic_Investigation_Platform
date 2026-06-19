@@ -1,16 +1,13 @@
 """Sender search: message_table records by display name or email."""
 
-from __future__ import annotations
-
 import logging
-from typing import Any
 
 import psycopg2.extras
 
 log = logging.getLogger(__name__)
 
 
-def _sender_patterns(sender: str) -> list[str]:
+def _sender_patterns(sender):
     """Build LIKE patterns for sender name or email (case-insensitive)."""
     s = sender.strip()
     if not s:
@@ -20,25 +17,30 @@ def _sender_patterns(sender: str) -> list[str]:
         local = s.split("@", 1)[0].lower()
         if len(local) > 2:
             patterns.append(f"%{local}%")
-    return list(dict.fromkeys(patterns))
+    # remove duplicates while keeping order
+    seen = {}
+    result = []
+    for p in patterns:
+        if p not in seen:
+            seen[p] = True
+            result.append(p)
+    return result
 
 
-def _sender_match_clause(alias: str = "") -> tuple[str, list[str]]:
+def _sender_match_clause(alias=""):
     """SQL fragment matching sender_name or from_email; returns (sql, pattern params)."""
-    prefix = f"{alias}." if alias else ""
-    return (
+    if alias:
+        prefix = f"{alias}."
+    else:
+        prefix = ""
+    sql = (
         f"(LOWER(COALESCE({prefix}sender_name, '')) LIKE %s "
-        f"OR LOWER(COALESCE({prefix}from_email, '')) LIKE %s)",
-        [],
+        f"OR LOWER(COALESCE({prefix}from_email, '')) LIKE %s)"
     )
+    return sql, []
 
 
-def fetch_messages_from_message_table(
-    conn,
-    sender: str,
-    *,
-    limit: int = 100,
-) -> tuple[list[dict[str, Any]], int]:
+def fetch_messages_from_message_table(conn, sender, limit=100):
     """
     Return full message_table rows matching sender_name or from_email.
     """
@@ -62,12 +64,14 @@ def fetch_messages_from_message_table(
     """
     with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
         cur.execute(sql, [pat, pat, limit])
-        rows = [dict(r) for r in cur.fetchall()]
+        rows = []
+        for r in cur.fetchall():
+            rows.append(dict(r))
 
     return rows, corpus_total
 
 
-def search_by_sender(conn, sender: str, *, limit: int = 100) -> dict[str, Any]:
+def search_by_sender(conn, sender, limit=100):
     """
     Sender search: query message_table by display name or email (partial match).
     """

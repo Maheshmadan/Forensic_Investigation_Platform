@@ -1,4 +1,3 @@
-from __future__ import annotations
 
 import argparse
 import json
@@ -6,7 +5,6 @@ import logging
 import os
 import re
 from pathlib import Path
-from typing import Any
 
 import psycopg2
 import psycopg2.extras
@@ -22,7 +20,7 @@ BM25_TOP_K = 20
 FINAL_TOP_K = 10
 MIN_SCORE = 0.05  # soft floor only; never drop all results when chunks exist
 
-_MODEL: Any = None
+_MODEL = None
 
 
 def _get_model():
@@ -39,16 +37,16 @@ def _get_model():
         return None
 
 
-def _query_terms(query: str) -> list[str]:
+def _query_terms(query):
     terms = [t for t in re.findall(r"[a-z0-9]+", query.lower()) if len(t) > 2]
     return terms[:12] or [query.lower()[:40]]
 
 
-def _chunk_key(row: dict) -> tuple:
+def _chunk_key(row):
     return (row.get("thread_id"), row.get("chunk_index"), row.get("embedding_id"))
 
 
-def vector_search(conn, query_vec, top_k: int = VECTOR_TOP_K) -> list[dict]:
+def vector_search(conn, query_vec, top_k= VECTOR_TOP_K):
     vec_str = str(query_vec.tolist())
     sql = """
         SELECT
@@ -78,7 +76,7 @@ def vector_search(conn, query_vec, top_k: int = VECTOR_TOP_K) -> list[dict]:
     return rows
 
 
-def bm25_search(conn, query: str, top_k: int = BM25_TOP_K) -> list[dict]:
+def bm25_search(conn, query, top_k= BM25_TOP_K):
     terms = _query_terms(query)
     if not terms:
         return []
@@ -86,7 +84,7 @@ def bm25_search(conn, query: str, top_k: int = BM25_TOP_K) -> list[dict]:
     score_parts = " + ".join(
         f"(CASE WHEN LOWER(chunk_text) LIKE %s THEN 1 ELSE 0 END)" for _ in terms
     )
-    params: list[Any] = [f"%{t}%" for t in terms]
+    params = [f"%{t}%" for t in terms]
     params.append(top_k)
 
     sql = f"""
@@ -114,7 +112,7 @@ def bm25_search(conn, query: str, top_k: int = BM25_TOP_K) -> list[dict]:
     return rows
 
 
-def _sender_match_sql() -> str:
+def _sender_match_sql():
     """SQL fragment: match sender display name or email on message_table."""
     return """(
         LOWER(COALESCE(sender_name, '')) LIKE %s
@@ -122,8 +120,8 @@ def _sender_match_sql() -> str:
     )"""
 
 
-def _message_rows_to_chunks(rows: list[dict], *, retrieval_source: str = "keyword") -> list[dict]:
-    chunks: list[dict] = []
+def _message_rows_to_chunks(rows, retrieval_source="keyword"):
+    chunks = []
     for i, r in enumerate(rows):
         body = str(r.get("body") or r.get("email_subject") or r.get("clean_body") or "")
         score = max(0.15, 0.85 - i * 0.03)
@@ -141,7 +139,7 @@ def _message_rows_to_chunks(rows: list[dict], *, retrieval_source: str = "keywor
     return chunks
 
 
-def sender_message_search(conn, sender: str, top_k: int = KEYWORD_TOP_K) -> list[dict]:
+def sender_message_search(conn, sender, top_k= KEYWORD_TOP_K):
     """Search messages by sender display name or email (partial match)."""
     sender = (sender or "").strip()
     if not sender:
@@ -149,7 +147,7 @@ def sender_message_search(conn, sender: str, top_k: int = KEYWORD_TOP_K) -> list
 
     pattern = f"%{sender.lower()}%"
     sender_params = [pattern, pattern]
-    rows: list[dict] = []
+    rows = []
 
     sql_mt = f"""
         SELECT message_id, thread_id,
@@ -201,8 +199,8 @@ def sender_message_search(conn, sender: str, top_k: int = KEYWORD_TOP_K) -> list
         except Exception as e:
             log.warning("[RAG] sender search on messages failed: %s", e)
 
-    seen: set[str] = set()
-    deduped: list[dict] = []
+    seen = set()
+    deduped = []
     for r in rows:
         mid = str(r.get("message_id") or "")
         if mid and mid not in seen:
@@ -213,18 +211,17 @@ def sender_message_search(conn, sender: str, top_k: int = KEYWORD_TOP_K) -> list
 
 def keyword_message_search(
     conn,
-    query: str,
-    top_k: int = KEYWORD_TOP_K,
-    *,
-    sender: str | None = None,
-) -> list[dict]:
+    query,
+    top_k=KEYWORD_TOP_K,
+    sender=None,
+):
     """Keyword search on message_table; optional sender filter (name or email)."""
     terms = _query_terms(query)
     if not terms and not (sender or "").strip():
         return []
 
-    params: list[Any] = []
-    clauses: list[str] = []
+    params = []
+    clauses = []
 
     if terms:
         text_where = " OR ".join(
@@ -264,9 +261,9 @@ def keyword_message_search(
     return _message_rows_to_chunks(rows, retrieval_source="keyword")
 
 
-def rerank_hybrid(vector_hits: list[dict], bm25_hits: list[dict], keyword_hits: list[dict]) -> list[dict]:
+def rerank_hybrid(vector_hits, bm25_hits, keyword_hits):
     """Merge vector, BM25, and keyword hits with reciprocal-rank fusion."""
-    fused: dict[tuple, dict] = {}
+    fused = {}
     weights = {"vector": 1.0, "bm25": 0.85, "keyword": 0.7}
 
     for source, hits in (("vector", vector_hits), ("bm25", bm25_hits), ("keyword", keyword_hits)):
@@ -296,14 +293,14 @@ def rerank_hybrid(vector_hits: list[dict], bm25_hits: list[dict], keyword_hits: 
     return ranked[:FINAL_TOP_K]
 
 
-def _safe_rollback(conn) -> None:
+def _safe_rollback(conn):
     try:
         conn.rollback()
     except Exception:
         pass
 
 
-def _attachment_table_ready(conn) -> bool:
+def _attachment_table_ready(conn):
     try:
         with conn.cursor() as cur:
             cur.execute(
@@ -355,7 +352,7 @@ def fetch_attachments_for_messages(conn, message_ids):
         _safe_rollback(conn)
         return {}
 
-    by_mid: dict[int, list] = {}
+    by_mid = {}
     for r in rows:
         mid = r.get("message_id_int")
         if mid is None:
@@ -364,7 +361,7 @@ def fetch_attachments_for_messages(conn, message_ids):
     return by_mid
 
 
-def _normalize_msg_id(val) -> str | int | None:
+def _normalize_msg_id(val):
     if val is None:
         return None
     if isinstance(val, int):
@@ -387,7 +384,7 @@ def fetch_message_details(conn, message_ids):
     int_ids = [m for m in norm_ids if isinstance(m, int)]
     str_ids = [m for m in norm_ids if isinstance(m, str)]
 
-    results: list[dict] = []
+    results = []
 
     if int_ids:
         sql = """
@@ -579,7 +576,7 @@ def count_searched(conn):
     return max(int(msg_count), int(msg_table_count)), int(thread_count), int(emb_count)
 
 
-def _format_chunk_row(ch: dict) -> dict:
+def _format_chunk_row(ch):
     sources = ch.get("sources")
     if isinstance(sources, set):
         source = ",".join(sorted(sources))
@@ -598,11 +595,10 @@ def _format_chunk_row(ch: dict) -> dict:
 
 
 def retrieve_chunks(
-    query: str,
-    *,
-    sender: str | None = None,
-    top_k: int = FINAL_TOP_K,
-) -> dict[str, Any]:
+    query,
+    sender=None,
+    top_k=FINAL_TOP_K,
+):
     """
     Hybrid RAG retrieval over embeddings (vector + BM25 + keyword).
     Returns raw chunk rows — no message_table expansion, no LLM answer.
@@ -619,12 +615,12 @@ def retrieve_chunks(
 
     conn = get_conn()
     try:
-        from database import pgvector_enabled
+        from utils.database import pgvector_enabled
 
         has_pgvector = pgvector_enabled(conn)
         messages_searched, threads_searched, embedding_rows = count_searched(conn)
 
-        vector_hits: list[dict] = []
+        vector_hits = []
         model = _get_model()
         if has_pgvector and model is not None and embedding_rows > 0:
             try:
@@ -669,11 +665,10 @@ def retrieve_chunks(
 
 
 def answer_query(
-    query: str | None = None,
-    *,
-    sender: str | None = None,
-    use_llm=True,
-    top_k: int = FINAL_TOP_K,
+    query = None,
+    sender = None,
+    use_llm = None,
+    top_k = FINAL_TOP_K,
 ):
     import sys
     from pathlib import Path
@@ -681,16 +676,15 @@ def answer_query(
     root = Path(__file__).resolve().parents[1]
     if str(root) not in sys.path:
         sys.path.insert(0, str(root))
-    from observability.mlflow_manager import get_manager
-    from observability.tracing import merge_stage_metrics
+    from observability.context import merge_stage_metrics
+    from observability.tracker import get_tracker
 
-    mgr = get_manager()
-    outer = (
-        mgr.stage("rag_query", run_type="rag", params={"query": (query or "")[:200], "sender": sender or ""})
-        if not mgr._has_active_run()
-        else _null_context()
-    )
-    with outer:
+    mgr = get_tracker()
+    if use_llm is None:
+        llm_mode = os.getenv("RAG_LLM_MODE", "none").lower()
+        use_llm = llm_mode != "none"
+
+    with _null_context():
         result = _answer_query_impl(query, sender=sender, use_llm=use_llm, top_k=top_k, mgr=mgr)
     obs = result.pop("observability", {})
     merge_stage_metrics({k: float(v) for k, v in obs.items() if isinstance(v, (int, float))})
@@ -706,14 +700,13 @@ class _null_context:
 
 
 def _answer_query_impl(
-    query: str | None,
-    *,
-    sender: str | None,
-    use_llm: bool,
-    top_k: int,
-    mgr,
+    query,
+    sender=None,
+    use_llm=True,
+    top_k=FINAL_TOP_K,
+    mgr=None,
 ):
-    obs: dict[str, float] = {}
+    obs = {}
     query_text = (query or "").strip()
     sender_text = (sender or "").strip()
 
@@ -734,7 +727,7 @@ def _answer_query_impl(
     llm_mode = os.getenv("RAG_LLM_MODE", "none")
 
     try:
-        from database import pgvector_enabled
+        from utils.database import pgvector_enabled
 
         has_pgvector = pgvector_enabled(conn)
         if not has_pgvector:
@@ -746,7 +739,7 @@ def _answer_query_impl(
 
         messages_searched, threads_searched, embedding_rows = count_searched(conn)
 
-        vector_hits: list[dict] = []
+        vector_hits = []
         with mgr.stage("query_embedding_generation", run_type="rag") as m:
             model = _get_model()
             if has_pgvector and model is not None and embedding_rows > 0 and semantic_q:

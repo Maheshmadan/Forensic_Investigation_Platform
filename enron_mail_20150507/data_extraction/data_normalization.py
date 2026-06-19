@@ -1,4 +1,3 @@
-from __future__ import annotations
 
 import hashlib
 import itertools
@@ -9,7 +8,6 @@ import sys
 import unicodedata
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
-from typing import Any
 from email.utils import getaddresses
 
 import pandas as pd
@@ -43,7 +41,7 @@ OUTPUT_COLUMNS = [
 ]
 
 
-def normalize_whitespace(text: str) -> str:
+def normalize_whitespace(text):
     if not text:
         return ""
     text = unicodedata.normalize("NFC", text)
@@ -53,13 +51,13 @@ def normalize_whitespace(text: str) -> str:
     return text.strip()
 
 
-def normalize_subject(subject: str | None) -> str:
+def normalize_subject(subject):
     if not subject:
         return ""
     return normalize_whitespace(subject)
 
 
-def normalize_date_utc(value: str | None) -> str:
+def normalize_date_utc(value):
     if not value:
         return ""
     parsed = pd.to_datetime(value, errors="coerce", utc=True)
@@ -68,7 +66,7 @@ def normalize_date_utc(value: str | None) -> str:
     return parsed.to_pydatetime().astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
 
-def normalize_email_address(address: str | None) -> str:
+def normalize_email_address(address):
     if not address:
         return ""
     address = str(address).strip().lower()
@@ -78,11 +76,18 @@ def normalize_email_address(address: str | None) -> str:
     return address.lower()
 
 
-def normalize_address_list(value: str | list | None) -> list[str]:
+def normalize_address_list(value):
     if not value:
         return []
-    raw_values = value if isinstance(value, list) else [str(value)]
-    parsed = getaddresses([", ".join(str(item) for item in raw_values if item)])
+    if isinstance(value, list):
+        raw_values = value
+    else:
+        raw_values = [str(value)]
+    joined_items = []
+    for item in raw_values:
+        if item:
+            joined_items.append(str(item))
+    parsed = getaddresses([", ".join(joined_items)])
     addresses = []
     seen = set()
     for name, addr in parsed:
@@ -93,7 +98,7 @@ def normalize_address_list(value: str | list | None) -> list[str]:
     return addresses
 
 
-def parse_display_name(raw: str | None) -> str:
+def parse_display_name(raw):
     if not raw or not isinstance(raw, str):
         return ""
     raw = raw.strip()
@@ -123,12 +128,12 @@ def parse_display_name(raw: str | None) -> str:
     return raw
 
 
-def extract_sender_name(x_from: str | None, sender: str | None) -> str:
+def extract_sender_name(x_from, sender):
     src = x_from if (x_from and isinstance(x_from, str) and x_from.strip()) else (sender or "")
     return parse_display_name(src)
 
 
-def extract_receiver_names(x_to: str | None, to_field: str | list | None) -> str:
+def extract_receiver_names(x_to, to_field):
     raw = x_to if (x_to and isinstance(x_to, str) and x_to.strip()) else ""
     
     if not raw:
@@ -139,7 +144,11 @@ def extract_receiver_names(x_to: str | None, to_field: str | list | None) -> str
                     names.append(parse_display_name(item))
                 else:
                     names.append(str(item))
-            return ", ".join(n for n in names if n)
+            good_names = []
+            for n in names:
+                if n:
+                    good_names.append(n)
+            return ", ".join(good_names)
         elif isinstance(to_field, str):
             raw = to_field
         elif to_field:
@@ -156,13 +165,24 @@ def extract_receiver_names(x_to: str | None, to_field: str | list | None) -> str
             if i < len(parts) - 1:
                 part += ">"
             names.append(parse_display_name(part))
-        return ", ".join(n for n in names if n)
+        good_names = []
+        for n in names:
+            if n:
+                good_names.append(n)
+        return ", ".join(good_names)
     else:
-        parts = [p.strip() for p in raw.split(",") if p.strip()]
-        return ", ".join(parse_display_name(p) for p in parts)
+        parts = []
+        for p in raw.split(","):
+            p = p.strip()
+            if p:
+                parts.append(p)
+        display_names = []
+        for p in parts:
+            display_names.append(parse_display_name(p))
+        return ", ".join(display_names)
 
 
-def extract_owner(x_origin: str | None, x_folder: str | None, mailbox: str | None) -> str:
+def extract_owner(x_origin, x_folder, mailbox):
     if x_origin and isinstance(x_origin, str) and x_origin.strip():
         return x_origin.strip()
     
@@ -181,7 +201,7 @@ def extract_owner(x_origin: str | None, x_folder: str | None, mailbox: str | Non
     return ""
 
 
-def clean_message_id(raw: str | None) -> str:
+def clean_message_id(raw):
     if not raw or not isinstance(raw, str):
         return ""
     cleaned = raw.strip().strip('"').strip("'")
@@ -190,7 +210,7 @@ def clean_message_id(raw: str | None) -> str:
     return cleaned
 
 
-def make_thread_key(subject: str | None) -> str:
+def make_thread_key(subject):
     if not subject:
         return ""
     normalized = normalize_subject(subject).lower()
@@ -231,9 +251,9 @@ GENERIC_THREAD_KEYS = frozenset({
 })
 
 
-def participant_set(rec: dict) -> set[str]:
+def participant_set(rec):
     """Normalized sender + all recipients for overlap checks."""
-    emails: set[str] = set()
+    emails = set()
     sender = normalize_email_address(rec.get("from_email") or rec.get("sender") or "")
     if sender:
         emails.add(sender)
@@ -251,7 +271,7 @@ def participant_set(rec: dict) -> set[str]:
     return emails
 
 
-def participants_overlap(left: dict, right: dict) -> bool:
+def participants_overlap(left, right):
     """True when two messages share at least one participant email."""
     a = participant_set(left)
     b = participant_set(right)
@@ -260,7 +280,7 @@ def participants_overlap(left: dict, right: dict) -> bool:
     return bool(a & b)
 
 
-def is_generic_thread_key(thread_key: str) -> bool:
+def is_generic_thread_key(thread_key):
     """Subjects too broad to thread by subject line alone."""
     if not thread_key:
         return True
@@ -307,20 +327,20 @@ MAX_THREAD_GROUP_SIZE = 20
 
 MAX_FORWARD_CHAIN_LAYERS = 12
 
-def needs_tight_conversation_bucket(subject_key: str) -> bool:
+def needs_tight_conversation_bucket(subject_key):
     if is_generic_thread_key(subject_key):
         return True
     return any(phrase in subject_key for phrase in HIGH_VOLUME_SUBJECT_PHRASES)
 
 
-def _record_owner(rec: dict) -> str:
+def _record_owner(rec):
     owner = rec.get("owner") or ""
     if owner:
         return str(owner).strip()
     return extract_owner(rec.get("x_origin"), rec.get("x_folder"), rec.get("mailbox")) or "unknown"
 
 
-def _parse_date_utc(value: str | None) -> datetime | None:
+def _parse_date_utc(value):
     if not value:
         return None
     parsed = pd.to_datetime(value, errors="coerce", utc=True)
@@ -329,7 +349,7 @@ def _parse_date_utc(value: str | None) -> datetime | None:
     return parsed.to_pydatetime()
 
 
-def _days_between(left: str | None, right: str | None) -> float | None:
+def _days_between(left, right):
     a = _parse_date_utc(left)
     b = _parse_date_utc(right)
     if not a or not b:
@@ -337,7 +357,7 @@ def _days_between(left: str | None, right: str | None) -> float | None:
     return abs((b - a).total_seconds()) / 86400.0
 
 
-def _fortnight_bucket(date_raw: str) -> str:
+def _fortnight_bucket(date_raw):
     parsed = _parse_date_utc(date_raw)
     if not parsed:
         return "unknown"
@@ -345,17 +365,17 @@ def _fortnight_bucket(date_raw: str) -> str:
     return str(ordinal // 14)
 
 
-def _day_bucket(date_raw: str) -> str:
+def _day_bucket(date_raw):
     return str(date_raw)[:10] if date_raw else "unknown"
 
 
-def _time_bucket_for_subject(subject_key: str, date_raw: str) -> str:
+def _time_bucket_for_subject(subject_key, date_raw):
     if needs_tight_conversation_bucket(subject_key):
         return _day_bucket(date_raw)
     return _fortnight_bucket(date_raw)
 
 
-def is_automated_broadcast(rec: dict) -> bool:
+def is_automated_broadcast(rec):
     subject_key = make_thread_key(rec.get("subject"))
     if needs_tight_conversation_bucket(subject_key):
         return True
@@ -381,7 +401,7 @@ def is_automated_broadcast(rec: dict) -> bool:
     return False
 
 
-def subjects_related(left_key: str, right_key: str) -> bool:
+def subjects_related(left_key, right_key):
     if not left_key or not right_key:
         return left_key == right_key
     if left_key == right_key:
@@ -390,7 +410,7 @@ def subjects_related(left_key: str, right_key: str) -> bool:
     return longer.startswith(shorter + " ") or longer == shorter
 
 
-def messages_can_chain(previous: dict, current: dict) -> bool:
+def messages_can_chain(previous, current):
     if not participants_overlap(previous, current):
         return False
 
@@ -429,7 +449,7 @@ def messages_can_chain(previous: dict, current: dict) -> bool:
     return gap is not None and gap <= 1
 
 
-def conversation_group_key(rec: dict) -> str:
+def conversation_group_key(rec):
     subject_key = make_thread_key(rec.get("subject"))
     owner = _record_owner(rec)
     sid = clean_message_id(rec.get("source_message_id")) or ""
@@ -448,13 +468,13 @@ def conversation_group_key(rec: dict) -> str:
     return f"{subject_key}#{owner}#{digest}#{bucket}"
 
 
-def _split_thread_group_by_chain_evidence(group: list[dict]) -> list[list[dict]]:
+def _split_thread_group_by_chain_evidence(group):
     if len(group) <= 1:
         return [group]
 
     sorted_group = sorted(group, key=_record_chronology_key)
-    subchains: list[list[dict]] = []
-    current: list[dict] = [sorted_group[0]]
+    subchains = []
+    current = [sorted_group[0]]
 
     for rec in sorted_group[1:]:
         if messages_can_chain(current[-1], rec):
@@ -471,12 +491,12 @@ def _split_thread_group_by_chain_evidence(group: list[dict]) -> list[list[dict]]
     return subchains
 
 
-def _has_meaningful_body(rec: dict) -> bool:
+def _has_meaningful_body(rec):
     body = rec.get("clean_body") or rec.get("body_clean") or ""
     return bool(str(body).strip())
 
 
-def _record_chronology_key(rec: dict) -> tuple:
+def _record_chronology_key(rec):
     return (
         rec.get("date_utc") or rec.get("date") or "",
         rec.get("folder_path") or rec.get("original_path") or "",
@@ -484,12 +504,12 @@ def _record_chronology_key(rec: dict) -> tuple:
     )
 
 
-def generate_message_id(counter: itertools.count) -> str:
+def generate_message_id(counter):
     """Generate sequential message ID: MSG0001, MSG0002, etc."""
     return f"MSG{next(counter):04d}"
 
 
-def generate_thread_id(counter: itertools.count) -> str:
+def generate_thread_id(counter):
     """Generate thread ID: THR0001, THR0002, etc."""
     return f"THR{next(counter):04d}"
 
@@ -508,14 +528,14 @@ SUBJECT_FORWARD_PATTERN = re.compile(r"^(fw|fwd|tr|wg)\s*(\[\d+\])?\s*[:>]", re.
 SUBJECT_REPLY_PATTERN = re.compile(r"^(re|aw|antw|sv|vs)\s*(\[\d+\])?\s*[:>]", re.IGNORECASE)
 
 
-def compact_clean_body(text: str | None) -> str:
+def compact_clean_body(text):
     """Collapse newlines, tabs, and repeated spaces to single spaces between words."""
     if not text or not isinstance(text, str):
         return ""
     return " ".join(text.split())
 
 
-def clean_body(body: str, compact: bool = False) -> str:
+def clean_body(body, compact = False):
     if not isinstance(body, str) or not body.strip():
         return ""
 
@@ -542,7 +562,7 @@ def clean_body(body: str, compact: bool = False) -> str:
     return final_text
 
 
-def classify_email_type(subject: str | None, body: str | None, fallback: str | None = None) -> str:
+def classify_email_type(subject, body, fallback = None):
     if fallback in {"original", "reply", "forward", "forward+reply"}:
         return fallback
     subject = subject or ""
@@ -562,12 +582,12 @@ def classify_email_type(subject: str | None, body: str | None, fallback: str | N
 
 
 
-def compute_body_hash(body: str) -> str:
+def compute_body_hash(body):
     normalized = normalize_whitespace(body) if body else ""
     return hashlib.md5(normalized.encode("utf-8")).hexdigest()
 
 
-def _dedupe_receivers(record: dict) -> tuple:
+def _dedupe_receivers(record):
     values = []
     for key in ("to_email", "to", "cc", "bcc"):
         value = record.get(key)
@@ -578,7 +598,7 @@ def _dedupe_receivers(record: dict) -> tuple:
     return tuple(sorted(normalize_email_address(str(v)) for v in values if v))
 
 
-def check_exact_duplicate(record: dict, seen: dict) -> tuple[bool, str | None]:
+def check_exact_duplicate(record, seen):
     message_id = record.get("message_id") or ""
     if message_id:
         key = ("mid", message_id)
@@ -606,7 +626,7 @@ def check_exact_duplicate(record: dict, seen: dict) -> tuple[bool, str | None]:
         return False, None
 
 
-def check_near_duplicate(record: dict, candidates: list[dict], threshold: float = 0.85) -> tuple[bool, str | None]:
+def check_near_duplicate(record, candidates, threshold = 0.85):
     subject = make_thread_key(record.get("subject"))
     from_email = normalize_email_address(record.get("from_email") or record.get("sender") or "")
     to_tuple = _dedupe_receivers(record)
@@ -650,16 +670,16 @@ def check_near_duplicate(record: dict, candidates: list[dict], threshold: float 
 
 
 
-def _is_forward_chain_member(rec: dict) -> bool:
+def _is_forward_chain_member(rec):
     depth = rec.get("forward_depth") or 1
     return depth > 1 or bool(rec.get("thread_body"))
 
 
-def assign_thread_relationships(records: list[dict]) -> list[dict]:
+def assign_thread_relationships(records):
     msg_counter = itertools.count(1)
     thread_counter = itertools.count(1)
 
-    by_source: dict[str, list[dict]] = {}
+    by_source = {}
     for rec in records:
         sid = rec.get("source_message_id")
         if sid and _is_forward_chain_member(rec):
@@ -671,7 +691,7 @@ def assign_thread_relationships(records: list[dict]) -> list[dict]:
         if len(group) > 1 or any((r.get("forward_depth") or 1) > 1 for r in group)
     }
 
-    chain_member_ids: dict[str, set[int]] = {
+    chain_member_ids = {
         sid: {id(r) for r in group} for sid, group in by_source.items()
     }
     for rec in records:
@@ -680,10 +700,10 @@ def assign_thread_relationships(records: list[dict]) -> list[dict]:
             by_source.setdefault(sid, []).append(rec)
             chain_member_ids.setdefault(sid, set()).add(id(rec))
 
-    seen_chain_ids: set[int] = set()
-    results: list[dict] = []
+    seen_chain_ids = set()
+    results = []
 
-    def _prune_forward_chain(group: list[dict]) -> list[dict]:
+    def _prune_forward_chain(group):
         """Keep forward layers that carry content; always retain shallowest layer."""
         if len(group) <= MAX_FORWARD_CHAIN_LAYERS:
             return group
@@ -714,8 +734,11 @@ def assign_thread_relationships(records: list[dict]) -> list[dict]:
             results.append(rec)
             seen_chain_ids.add(id(rec))
 
-    remaining = [r for r in records if id(r) not in seen_chain_ids]
-    thread_groups: dict[str, list[dict]] = {}
+    remaining = []
+    for r in records:
+        if id(r) not in seen_chain_ids:
+            remaining.append(r)
+    thread_groups = {}
     for rec in remaining:
         key = (
             rec.get("_thread_group_key")
@@ -745,14 +768,14 @@ def assign_thread_relationships(records: list[dict]) -> list[dict]:
     return results
 
 
-def validate_thread_chains(records: list[dict]) -> dict[str, Any]:
-    by_thread: dict[str, list[dict]] = {}
+def validate_thread_chains(records):
+    by_thread = {}
     for rec in records:
         tid = rec.get("thread_id")
         if tid:
             by_thread.setdefault(tid, []).append(rec)
 
-    broken_threads: list[dict[str, Any]] = []
+    broken_threads = []
     total_orphan_parents = 0
     total_date_violations = 0
     total_multi_component = 0
@@ -762,7 +785,7 @@ def validate_thread_chains(records: list[dict]) -> dict[str, Any]:
             continue
         id_set = {r["message_id"] for r in rows if r.get("message_id")}
         id_to_date = {r["message_id"]: r.get("date_utc") or "" for r in rows}
-        children: dict[str, list[str]] = {}
+        children = {}
         for r in rows:
             p = r.get("parent_message_id")
             if p and p in id_set:
@@ -784,7 +807,7 @@ def validate_thread_chains(records: list[dict]) -> dict[str, Any]:
                 date_violations += 1
 
         roots = [r["message_id"] for r in rows if not r.get("parent_message_id") or r["parent_message_id"] not in id_set]
-        visited: set[str] = set()
+        visited = set()
         components = 0
         for root in roots:
             if root in visited:
@@ -822,7 +845,7 @@ def validate_thread_chains(records: list[dict]) -> dict[str, Any]:
         "broken_examples": broken_threads,
     }
 
-def map_extraction_to_schema(record: dict) -> dict:
+def map_extraction_to_schema(record):
     source_message_id = clean_message_id(record.get("source_message_id"))
     date_utc = normalize_date_utc(record.get("date_utc") or record.get("date"))
 
@@ -925,10 +948,10 @@ def map_extraction_to_schema(record: dict) -> dict:
 
 
 def normalize_emails(
-    input_path: str,
-    detect_near_duplicates: bool = False,
-    progress: bool = False,
-) -> pd.DataFrame:
+    input_path,
+    detect_near_duplicates = False,
+    progress = False,
+):
     records = []
     with open(input_path, "r", encoding="utf-8") as f:
         for line in f:
@@ -966,8 +989,8 @@ def normalize_emails(
     if progress:
         print("Running duplicate detection ...", flush=True)
 
-    seen_exact: dict = {}
-    near_buckets: dict[tuple, list[dict]] = {}
+    seen_exact = {}
+    near_buckets = {}
 
     for record in mapped_records:
         if record.get("duplicate_flag"):
@@ -989,7 +1012,7 @@ def normalize_emails(
 
     if detect_near_duplicates:
         for bucket in near_buckets.values():
-            candidates: list[dict] = []
+            candidates = []
             for record in bucket:
                 is_near, _original = check_near_duplicate(record, candidates)
                 record["near_duplicate_flag"] = is_near

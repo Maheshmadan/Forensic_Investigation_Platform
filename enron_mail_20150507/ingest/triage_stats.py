@@ -1,21 +1,16 @@
 """Triage statistics: global corpus vs one ingest upload."""
 
-from __future__ import annotations
-
-from typing import Any, Optional
-
-from database import db_cursor, get_connection
+from utils.database import db_cursor, get_connection
 
 
-def _label_sum(label_rows: dict[str, int], *names: str) -> int:
-    return sum(label_rows.get(n, 0) for n in names)
+def _label_sum(label_rows, *names):
+    total = 0
+    for name in names:
+        total = total + label_rows.get(name, 0)
+    return total
 
 
-def compute_triage_stats(
-    conn,
-    *,
-    message_ids: Optional[list[str]] = None,
-) -> dict[str, Any]:
+def compute_triage_stats(conn, message_ids=None):
     """
     Aggregate triage table.
 
@@ -23,7 +18,7 @@ def compute_triage_stats(
     message_ids=[...] -> only that upload batch.
     """
     where = ""
-    params: list[Any] = []
+    params = []
     if message_ids is not None:
         if not message_ids:
             return _empty_stats(scope="upload", message_ids=[])
@@ -31,36 +26,40 @@ def compute_triage_stats(
         params.append(message_ids)
 
     with db_cursor(conn) as cur:
-        cur.execute(f"SELECT COUNT(*) AS n FROM triage{where}", params)
+        cur.execute("SELECT COUNT(*) AS n FROM triage" + where, params)
         total = int(cur.fetchone()["n"])
 
         cur.execute(
-            f"""
+            """
             SELECT COALESCE(LOWER(triage_label), 'unlabeled') AS label, COUNT(*) AS cnt
-            FROM triage{where}
+            FROM triage"""
+            + where
+            + """
             GROUP BY 1
             """,
             params,
         )
-        label_rows = {r["label"]: int(r["cnt"]) for r in cur.fetchall()}
+        label_rows = {}
+        for r in cur.fetchall():
+            label_rows[r["label"]] = int(r["cnt"])
 
-        dup_sql = f"SELECT COUNT(*) AS n FROM triage{where}"
+        dup_sql = "SELECT COUNT(*) AS n FROM triage" + where
         if where:
-            dup_sql += " AND COALESCE(is_duplicate, FALSE) = TRUE"
+            dup_sql = dup_sql + " AND COALESCE(is_duplicate, FALSE) = TRUE"
         else:
-            dup_sql += " WHERE COALESCE(is_duplicate, FALSE) = TRUE"
+            dup_sql = dup_sql + " WHERE COALESCE(is_duplicate, FALSE) = TRUE"
         cur.execute(dup_sql, params)
         duplicates = int(cur.fetchone()["n"])
 
         cur.execute(
-            f"""
+            """
             SELECT
               COUNT(*) FILTER (WHERE priority_score >= 0.66) AS high,
               COUNT(*) FILTER (WHERE priority_score >= 0.33 AND priority_score < 0.66) AS medium,
               COUNT(*) FILTER (WHERE priority_score < 0.33) AS low,
               COUNT(*) FILTER (WHERE priority_score IS NULL) AS unscored
-            FROM triage{where}
-            """,
+            FROM triage"""
+            + where,
             params,
         )
         pr = cur.fetchone()
@@ -72,12 +71,12 @@ def compute_triage_stats(
         }
 
         cur.execute(
-            f"""
+            """
             SELECT
               COUNT(*) FILTER (WHERE processed_at IS NOT NULL) AS success,
               COUNT(*) FILTER (WHERE processed_at IS NULL) AS pending
-            FROM triage{where}
-            """,
+            FROM triage"""
+            + where,
             params,
         )
         proc = cur.fetchone()
@@ -85,11 +84,15 @@ def compute_triage_stats(
         non_dup_where = where
         non_dup_params = list(params)
         if non_dup_where:
-            non_dup_where += " AND COALESCE(is_duplicate, FALSE) = FALSE"
+            non_dup_where = non_dup_where + " AND COALESCE(is_duplicate, FALSE) = FALSE"
         else:
             non_dup_where = " WHERE COALESCE(is_duplicate, FALSE) = FALSE"
-        cur.execute(f"SELECT COUNT(*) AS n FROM triage{non_dup_where}", non_dup_params)
+        cur.execute("SELECT COUNT(*) AS n FROM triage" + non_dup_where, non_dup_params)
         non_duplicate_total = int(cur.fetchone()["n"])
+
+    msg_id_count = None
+    if message_ids is not None:
+        msg_id_count = len(message_ids)
 
     return {
         "total_messages": total,
@@ -105,11 +108,13 @@ def compute_triage_stats(
             "pending_or_failed": int(proc["pending"] or 0),
         },
         "label_breakdown": label_rows,
-        "message_id_count": len(message_ids) if message_ids is not None else None,
+        "message_id_count": msg_id_count,
     }
 
 
-def _empty_stats(*, scope: str, message_ids: list[str]) -> dict[str, Any]:
+def _empty_stats(scope="upload", message_ids=None):
+    if message_ids is None:
+        message_ids = []
     return {
         "scope": scope,
         "total_messages": 0,
@@ -126,7 +131,7 @@ def _empty_stats(*, scope: str, message_ids: list[str]) -> dict[str, Any]:
     }
 
 
-def global_triage_stats() -> dict[str, Any]:
+def global_triage_stats():
     conn = get_connection()
     try:
         data = compute_triage_stats(conn, message_ids=None)
@@ -136,7 +141,7 @@ def global_triage_stats() -> dict[str, Any]:
         conn.close()
 
 
-def upload_triage_stats(run_id: str) -> dict[str, Any]:
+def upload_triage_stats(run_id):
     from ingest.runs import get_ingest_run_meta, get_message_ids_for_run
 
     meta = get_ingest_run_meta(run_id)
@@ -148,18 +153,17 @@ def upload_triage_stats(run_id: str) -> dict[str, Any]:
     try:
         stats = compute_triage_stats(conn, message_ids=message_ids)
         in_triage = stats["total_messages"]
-        stats.update(
-            {
-                "scope": "upload",
-                "found": True,
-                "ingest_run_id": run_id,
-                "ingest_started_at": meta.get("started_at"),
-                "ingest_stages": meta.get("stages"),
-                "upload_message_ids": len(message_ids),
-                "triage_rows_for_upload": in_triage,
-                "not_yet_in_triage": max(0, len(message_ids) - in_triage),
-            }
-        )
+        not_yet = len(message_ids) - in_triage
+        if not_yet < 0:
+            not_yet = 0
+        stats["scope"] = "upload"
+        stats["found"] = True
+        stats["ingest_run_id"] = run_id
+        stats["ingest_started_at"] = meta.get("started_at")
+        stats["ingest_stages"] = meta.get("stages")
+        stats["upload_message_ids"] = len(message_ids)
+        stats["triage_rows_for_upload"] = in_triage
+        stats["not_yet_in_triage"] = not_yet
         return stats
     finally:
         conn.close()

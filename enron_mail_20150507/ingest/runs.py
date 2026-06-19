@@ -1,33 +1,54 @@
 
-
-from __future__ import annotations
-
 import json
 import logging
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Optional
 
-from database import db_cursor, ensure_pipeline_runs, get_connection
+from utils.database import db_cursor, ensure_pipeline_runs, get_connection
 
 log = logging.getLogger(__name__)
 
 INGEST_RUN_PARAM_KEY = "ingest_run_id"
 
 
-def new_run_id() -> str:
+def new_run_id():
     return str(uuid.uuid4())
 
 
+def register_ingest_run(run_id=None, source="unknown", input_label=None):
+    """Create or confirm an ingest run id and persist it before processing starts."""
+    rid = (run_id or "").strip() or new_run_id()
+    record_ingest_stage(
+        rid,
+        "ingest_started",
+        params={"source": source, "input": input_label or ""},
+        metrics={"started_at": datetime.now(timezone.utc).isoformat()},
+    )
+    return rid
+
+
+def attach_message_ids(run_id, message_ids):
+    """Link uploaded message ids to an ingest run for per-upload triage stats."""
+    if not run_id or not message_ids:
+        return
+    record_ingest_stage(
+        run_id,
+        "message_registry",
+        metrics={
+            "message_ids": list(message_ids),
+            "message_count": len(message_ids),
+        },
+    )
+
+
 def record_ingest_stage(
-    run_id: str,
-    stage: str,
-    *,
-    status: str = "success",
-    params: dict[str, Any] | None = None,
-    metrics: dict[str, Any] | None = None,
-    duration_sec: float | None = None,
-) -> None:
+    run_id,
+    stage,
+    status="success",
+    params=None,
+    metrics=None,
+    duration_sec=None,
+):
     """Persist one ingest stage; metrics may include message_ids (list)."""
     payload_params = dict(params or {})
     payload_params[INGEST_RUN_PARAM_KEY] = run_id
@@ -53,10 +74,10 @@ def record_ingest_stage(
         finally:
             conn.close()
     except Exception as exc:
-        log.debug("record_ingest_stage skipped: %s", exc)
+        log.warning("record_ingest_stage failed (stage=%s run=%s): %s", stage, run_id, exc)
 
 
-def merge_run_metrics(run_id: str, extra: dict[str, Any]) -> None:
+def merge_run_metrics(run_id, extra):
     if not extra:
         return
     try:
@@ -85,7 +106,12 @@ def merge_run_metrics(run_id: str, extra: dict[str, Any]) -> None:
                 new_ids = list(extra.get("message_ids") or [])
                 if new_ids:
                     seen = set(old_ids)
-                    merged["message_ids"] = old_ids + [m for m in new_ids if m not in seen]
+                    combined_ids = list(old_ids)
+                    for mid in new_ids:
+                        if mid not in seen:
+                            seen.add(mid)
+                            combined_ids.append(mid)
+                    merged["message_ids"] = combined_ids
                 for key, val in extra.items():
                     if key == "message_ids":
                         continue
@@ -101,15 +127,15 @@ def merge_run_metrics(run_id: str, extra: dict[str, Any]) -> None:
         finally:
             conn.close()
     except Exception as exc:
-        log.debug("merge_run_metrics skipped: %s", exc)
+        log.warning("merge_run_metrics failed (run=%s): %s", run_id, exc)
 
 
-def get_message_ids_for_run(run_id: str) -> list[str]:
+def get_message_ids_for_run(run_id):
     conn = get_connection()
     try:
         ensure_pipeline_runs(conn)
-        ids: list[str] = []
-        seen: set[str] = set()
+        ids = []
+        seen = set()
         with db_cursor(conn) as cur:
             cur.execute(
                 """
@@ -134,7 +160,7 @@ def get_message_ids_for_run(run_id: str) -> list[str]:
         conn.close()
 
 
-def get_ingest_run_meta(run_id: str) -> dict[str, Any] | None:
+def get_ingest_run_meta(run_id):
     conn = get_connection()
     try:
         ensure_pipeline_runs(conn)
@@ -148,32 +174,45 @@ def get_ingest_run_meta(run_id: str) -> dict[str, Any] | None:
                 """,
                 (INGEST_RUN_PARAM_KEY, run_id),
             )
-            rows = [dict(r) for r in cur.fetchall()]
+            rows = []
+            for r in cur.fetchall():
+                rows.append(dict(r))
         if not rows:
             return None
-        started = min(
-            (r["started_at"] for r in rows if r.get("started_at")),
-            default=None,
-        )
-        return {
-            "ingest_run_id": run_id,
-            "stages": [
+        started = None
+        for r in rows:
+            if r.get("started_at"):
+                if started is None or r["started_at"] < started:
+                    started = r["started_at"]
+        stage_list = []
+        for r in rows:
+            started_at = None
+            if r.get("started_at"):
+                started_at = r["started_at"].isoformat()
+            stage_list.append(
                 {
                     "pipeline_run_id": r["run_id"],
                     "stage": r["stage"],
                     "status": r["status"],
-                    "started_at": r["started_at"].isoformat() if r.get("started_at") else None,
+                    "started_at": started_at,
                     "duration_sec": r.get("duration_sec"),
                 }
-                for r in rows
-            ],
+            )
+        started_iso = None
+        if started:
+            started_iso = started.isoformat()
+        return {
+            "ingest_run_id": run_id,
+            "stages": stage_list,
             "message_ids": get_message_ids_for_run(run_id),
-            "started_at": started.isoformat() if started else None,
+            "started_at": started_iso,
         }
     finally:
         conn.close()
 
 
-def resolve_run_id(run_id: Optional[str] = None, header_run_id: Optional[str] = None) -> str:
+def resolve_run_id(run_id=None, header_run_id=None):
     rid = (run_id or header_run_id or "").strip()
-    return rid or new_run_id()
+    if rid:
+        return rid
+    return new_run_id()

@@ -1,28 +1,6 @@
 """
 Shared LLM client: Groq primary, local Ollama fallback (spec Part 9).
-
-Groq is tried first. When Groq is unavailable (no API key / package) OR a Groq call
-fails - in particular a rate limit / "too many requests" / 429 / quota-exhausted
-error - the client transparently falls back to a small local Ollama model so the
-pipeline keeps producing meaningful output instead of dropping to templates.
-
-Compute:
-  * GLiNER (entity NER) device is handled separately by pipeline_helpers.detect_compute_device.
-  * Ollama uses the GPU automatically when one is available, otherwise CPU.
-    This module detects the device and logs it so runs are reproducible.
-
-Environment variables:
-  GROQ_API_KEY            Groq key (enables the primary backend)
-  GROQ_MODEL              Groq model id (default from pipeline_helpers)
-  GROQ_MAX_RETRIES        Groq retries before falling back (default 2)
-  GROQ_REQUEST_DELAY_SEC  delay between Groq calls (default from pipeline_helpers)
-  OLLAMA_MODEL            small local model (default "llama3.2:3b")
-  OLLAMA_HOST             Ollama server (default "http://127.0.0.1:11434")
-  OLLAMA_AUTO_PULL        "1" to auto-pull the model if missing (default "1")
-  DISABLE_OLLAMA          "1" to disable the Ollama fallback entirely
 """
-
-from __future__ import annotations
 
 import logging
 import os
@@ -35,11 +13,8 @@ log = logging.getLogger("ediscovery.nlp.llm")
 try:
     from groq import Groq
 except ImportError:
-    Groq = None  # type: ignore
+    Groq = None
 
-
-# Error fragments that mean "Groq cannot serve this request right now" - we should
-# stop retrying Groq and use the Ollama fallback instead of failing the case.
 _RATE_LIMIT_HINTS = (
     "rate limit",
     "rate_limit",
@@ -54,8 +29,8 @@ _RATE_LIMIT_HINTS = (
 )
 
 
-def detect_llm_device() -> str:
-    """Return 'cuda' if a GPU is visible to torch, else 'cpu'. Ollama uses it automatically."""
+def detect_llm_device():
+    """Return 'cuda' if a GPU is visible to torch, else 'cpu'."""
     try:
         import torch
 
@@ -66,19 +41,18 @@ def detect_llm_device() -> str:
     return "cpu"
 
 
-def _is_rate_limited(exc: Exception) -> bool:
+def _is_rate_limited(exc):
     msg = str(exc).lower()
-    return any(hint in msg for hint in _RATE_LIMIT_HINTS)
+    for hint in _RATE_LIMIT_HINTS:
+        if hint in msg:
+            return True
+    return False
 
 
 class GroqClient:
-    """Groq-first LLM client with automatic local Ollama fallback.
+    """Groq-first LLM client with automatic local Ollama fallback."""
 
-    Public interface is unchanged (.available, .model, .client, .chat) so the rest
-    of the pipeline does not need to know which backend actually answered.
-    """
-
-    def __init__(self) -> None:
+    def __init__(self):
         self.client = None
         self.model = os.getenv("GROQ_MODEL", GROQ_MODEL)
         self.delay = float(os.getenv("GROQ_REQUEST_DELAY_SEC", str(GROQ_REQUEST_DELAY_SEC)))
@@ -97,20 +71,19 @@ class GroqClient:
         self.ollama_host = os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434")
         self.device = detect_llm_device()
         self._ollama = None
-        self._ollama_ready: bool | None = None
-        self.last_backend: str | None = None
+        self._ollama_ready = None
+        self.last_backend = None
         if os.getenv("DISABLE_OLLAMA", "0").strip() == "1":
             self._ollama_ready = False
 
-    # ------------------------------------------------------------------
-    # Availability
-    # ------------------------------------------------------------------
     @property
-    def available(self) -> bool:
+    def available(self):
         """True if either Groq or the Ollama fallback can serve a request."""
-        return self.client is not None or self._ensure_ollama()
+        if self.client is not None:
+            return True
+        return self._ensure_ollama()
 
-    def _ensure_ollama(self) -> bool:
+    def _ensure_ollama(self):
         """Lazily connect to Ollama (and pull the model if needed). Cached."""
         if self._ollama_ready is not None:
             return self._ollama_ready
@@ -122,17 +95,27 @@ class GroqClient:
             return False
         try:
             client = ollama.Client(host=self.ollama_host)
-            names: set[str] = set()
+            names = set()
             try:
-                for m in client.list().get("models", []):
-                    name = m.get("model") or m.get("name")
+                model_list = client.list().get("models", [])
+                for item in model_list:
+                    name = item.get("model")
+                    if not name:
+                        name = item.get("name")
                     if name:
                         names.add(name)
             except Exception:
                 names = set()
-            present = self.ollama_model in names or any(
-                str(n).startswith(self.ollama_model) for n in names
-            )
+
+            present = False
+            if self.ollama_model in names:
+                present = True
+            else:
+                for name in names:
+                    if str(name).startswith(self.ollama_model):
+                        present = True
+                        break
+
             if not present and os.getenv("OLLAMA_AUTO_PULL", "1").strip() == "1":
                 log.info("Pulling Ollama model %s ...", self.ollama_model)
                 client.pull(self.ollama_model)
@@ -150,16 +133,13 @@ class GroqClient:
         return self._ollama_ready
 
     @property
-    def active_model(self) -> str:
+    def active_model(self):
         """Model id of whichever backend last answered (for note metadata)."""
         if self.last_backend == "ollama":
-            return f"ollama:{self.ollama_model}"
+            return "ollama:" + self.ollama_model
         return self.model
 
-    # ------------------------------------------------------------------
-    # Chat
-    # ------------------------------------------------------------------
-    def chat(self, prompt: str, max_tokens: int = 220, temperature: float = 0.1) -> str | None:
+    def chat(self, prompt, max_tokens=220, temperature=0.1):
         """Return model text. Tries Groq first, then Ollama on failure/rate limit."""
         self._call_count += 1
 
@@ -181,7 +161,7 @@ class GroqClient:
 
         return None
 
-    def _chat_groq(self, prompt: str, max_tokens: int, temperature: float) -> tuple[str | None, bool]:
+    def _chat_groq(self, prompt, max_tokens, temperature):
         """Return (text, rate_limited). text is None on failure."""
         retries = int(os.getenv("GROQ_MAX_RETRIES", "2"))
         backoff = self.delay
@@ -204,13 +184,13 @@ class GroqClient:
                 if attempt < retries:
                     log.warning("Groq attempt %d failed: %s - retry in %.1fs", attempt, exc, backoff / 2)
                     time.sleep(backoff / 2)
-                    backoff *= 2
+                    backoff = backoff * 2
                 else:
                     log.error("Groq failed after %d attempts: %s", retries, exc)
                     return None, False
         return None, False
 
-    def _chat_ollama(self, prompt: str, max_tokens: int, temperature: float) -> str | None:
+    def _chat_ollama(self, prompt, max_tokens, temperature):
         try:
             resp = self._ollama.chat(
                 model=self.ollama_model,
@@ -219,9 +199,12 @@ class GroqClient:
             )
             content = ""
             if isinstance(resp, dict):
-                content = (resp.get("message", {}) or {}).get("content", "")
+                message = resp.get("message", {}) or {}
+                content = message.get("content", "")
             else:
-                content = getattr(getattr(resp, "message", None), "content", "") or ""
+                message = getattr(resp, "message", None)
+                if message:
+                    content = getattr(message, "content", "") or ""
             return content.strip()
         except Exception as exc:
             log.error("Ollama chat failed: %s", exc)

@@ -1,19 +1,30 @@
-"""Platform observability: MLflow runs, timing, decorators."""
+"""Centralized observability — MLflow experiment tracking and end-to-end tracing."""
 
-from observability.decorators import track_database, track_llm, track_run, track_stage
-from observability.mlflow_manager import MLflowManager, get_manager
-from observability.tracing import RequestContext, clear_request_context, get_request_context, new_request_id, set_request_context
+from observability.context import (
+    RequestContext,
+    clear_request_context,
+    get_request_context,
+    get_stage_metrics,
+    merge_stage_metrics,
+    new_request_id,
+    numeric_metrics,
+    set_request_context,
+)
+from observability.decorators import track_database, track_llm, track_stage
+from observability.tracker import MLflowTracker, get_tracker
 
 __all__ = [
-    "MLflowManager",
+    "MLflowTracker",
     "RequestContext",
     "clear_request_context",
-    "get_manager",
     "get_request_context",
+    "get_stage_metrics",
+    "get_tracker",
+    "merge_stage_metrics",
     "new_request_id",
+    "numeric_metrics",
     "set_request_context",
     "track_database",
     "track_llm",
-    "track_run",
     "track_stage",
 ]

@@ -21,9 +21,14 @@ MAILBOX_NAME_MAP = {
 
 
 def is_na(val):
-    if val is None or (isinstance(val, float) and pd.isna(val)):
+    if val is None:
         return True
-    return str(val).strip() in NA_VALUES
+    if isinstance(val, float) and pd.isna(val):
+        return True
+    s = str(val).strip()
+    if s in NA_VALUES:
+        return True
+    return False
 
 
 def parse_email_field(val):
@@ -62,7 +67,8 @@ def clean_email_address(raw):
         local = re.sub(r"[^a-z0-9._+-]", "", local)
         local = re.sub(r"\.(illinois_power|enron_development|mailman).*$", "", local, flags=re.I)
         if local and not re.match(r"^[\.\-]+$", local):
-            return _fix_local_part(f"{local}@{m.group(2).lower()}")
+            email = f"{local}@{m.group(2).lower()}"
+            return _fix_local_part(email)
 
     m = re.search(r"([a-z0-9][a-z0-9._+-]*@[a-z0-9.-]+\.[a-z]{2,})", s.lower())
     if m:
@@ -78,7 +84,11 @@ def _fix_local_part(email):
     local = local.strip(".'\"")
     local = re.sub(r"^\.*", "", local)
     local = re.sub(r"\(e-?mail\)", "", local, flags=re.I)
-    if not local or re.match(r"^[\.\'\-]+$", local) or local.startswith("/"):
+    if not local:
+        return ""
+    if re.match(r"^[\.\'\-]+$", local):
+        return ""
+    if local.startswith("/"):
         return ""
     return f"{local}@{domain}"
 
@@ -88,10 +98,18 @@ def title_case_name(name):
         return ""
     parts = []
     for word in name.split():
-        if word.upper() in ("II", "III", "IV", "JR", "SR"):
-            parts.append(word.upper() if word.upper() in ("JR", "SR") else word.title())
+        upper = word.upper()
+        if upper in ("II", "III", "IV", "JR", "SR"):
+            if upper in ("JR", "SR"):
+                parts.append(upper)
+            else:
+                parts.append(word.title())
         elif "-" in word:
-            parts.append("-".join(p.capitalize() for p in word.split("-") if p))
+            subparts = []
+            for p in word.split("-"):
+                if p:
+                    subparts.append(p.capitalize())
+            parts.append("-".join(subparts))
         elif "'" in word:
             bits = word.split("'", 1)
             parts.append(bits[0].capitalize() + "'" + bits[1].capitalize())
@@ -105,14 +123,22 @@ def name_from_local_part(email):
         return ""
     local = email.split("@", 1)[0]
     local = local.strip(".'\"")
-    if not local or local.startswith("/") or local.startswith("."):
+    if not local:
+        return ""
+    if local.startswith("/"):
+        return ""
+    if local.startswith("."):
         return ""
 
     local = re.split(r"[/\\]", local)[0]
     local = re.sub(r"\.(illinois_power|enron_development|e-mail|mailman|enronxgate).*$", "", local, flags=re.I)
 
     bits = re.split(r"[._+-]+", local)
-    bits = [b for b in bits if b and b not in ("e", "mail", "email")]
+    clean_bits = []
+    for b in bits:
+        if b and b not in ("e", "mail", "email"):
+            clean_bits.append(b)
+    bits = clean_bits
     if not bits:
         return ""
 
@@ -129,14 +155,18 @@ def name_from_local_part(email):
             return bits[0].capitalize()
         return ""
 
-    return title_case_name(" ".join(bits[:3]))
+    name_parts = bits[:3]
+    return title_case_name(" ".join(name_parts))
 
 
 def is_bad_display_name(name):
-    if not name or len(name.strip()) < 2:
+    if not name:
+        return True
+    if len(name.strip()) < 2:
         return True
     n = name.strip()
-    if n.lower() in ("mailto", "notes", "communications", "listmanager"):
+    low = n.lower()
+    if low in ("mailto", "notes", "communications", "listmanager"):
         return True
     if len(n) <= 2 and n.isalpha():
         return True
@@ -144,9 +174,9 @@ def is_bad_display_name(name):
         "mailto:", "[notes:", "/ou=", "/o=enron", "@enron", " on 20",
         "imceanotes", " at enron", " at ccmail", "(e-mail)", "(ps",
     )
-    low = n.lower()
-    if any(b in low for b in bad_bits):
-        return True
+    for b in bad_bits:
+        if b in low:
+            return True
     if "@" in n:
         return True
     if re.match(r'^[\s"\'.]+$', n):
@@ -158,7 +188,10 @@ def is_bad_display_name(name):
 
 def clean_display_name(raw_name, email):
 
-    raw = "" if is_na(raw_name) else str(raw_name).strip()
+    if is_na(raw_name):
+        raw = ""
+    else:
+        raw = str(raw_name).strip()
     email = clean_email_address(email)
 
     name = ""
@@ -175,7 +208,10 @@ def clean_display_name(raw_name, email):
     if not name:
         name = parse_display_name(raw)
         if is_bad_display_name(name):
-            name = parse_display_name(f"{raw} <{email}>") if email else ""
+            if email:
+                name = parse_display_name(f"{raw} <{email}>")
+            else:
+                name = ""
 
     if not name or is_bad_display_name(name):
         m = re.match(r'^["\']?([^/@"]+)', raw)
@@ -198,15 +234,19 @@ def clean_display_name(raw_name, email):
         name = name.split("/")[0].strip()
 
     if "," in name and "@" not in name:
-        parts = [p.strip() for p in name.split(",", 1)]
-        if len(parts) == 2 and parts[0] and parts[1]:
-            name = f"{parts[1]} {parts[0]}"
+        parts = name.split(",", 1)
+        part0 = parts[0].strip()
+        part1 = parts[1].strip()
+        if part0 and part1:
+            name = f"{part1} {part0}"
 
     name = re.sub(r"\[mailto:[^\]]+\]", "", name, flags=re.I)
     if "," in name:
-        parts = [p.strip() for p in name.split(",", 1)]
-        if len(parts) == 2 and parts[0] and parts[1] and "@" not in name:
-            name = f"{parts[1]} {parts[0]}"
+        parts = name.split(",", 1)
+        part0 = parts[0].strip()
+        part1 = parts[1].strip()
+        if part0 and part1 and "@" not in name:
+            name = f"{part1} {part0}"
 
     name = re.sub(r"\.(illinois_power|enron_development|enronxgate).*$", "", name, flags=re.I)
     name = name.strip().strip('"').strip("'").strip(".")
@@ -244,7 +284,8 @@ def name_lookup_key(name):
     cleaned = clean_display_name(name, "")
     if cleaned:
         return cleaned.lower()
-    return re.sub(r"\s+", " ", str(name or "").lower().strip())
+    raw = str(name or "").lower().strip()
+    return re.sub(r"\s+", " ", raw)
 
 
 def build_canonical_map(all_emails):
@@ -254,7 +295,10 @@ def build_canonical_map(all_emails):
         if e and "@" in e and not e.startswith("/"):
             emails.append(e)
 
-    canon = {e: e for e in emails}
+    canon = {}
+    for e in emails:
+        canon[e] = e
+
     dotted_index = {}
 
     for email in emails:
@@ -263,7 +307,8 @@ def build_canonical_map(all_emails):
             first, last = local.split(".", 1)
             if first and last:
                 key = (domain, (first[0] + last).lower())
-                dotted_index.setdefault(key, email)
+                if key not in dotted_index:
+                    dotted_index[key] = email
 
     for email in emails:
         local, domain = email.split("@", 1)
@@ -278,11 +323,14 @@ def build_canonical_map(all_emails):
 def collect_name_to_email(df):
     mapping = {}
     has_at = df["from_email"].astype(str).str.contains("@", na=False)
-    for from_raw, sender_name in zip(df.loc[has_at, "from_email"], df.loc[has_at, "sender_name"]):
+    from_rows = df.loc[has_at, "from_email"]
+    name_rows = df.loc[has_at, "sender_name"]
+    for from_raw, sender_name in zip(from_rows, name_rows):
         email = clean_email_address(from_raw)
         if not email:
             continue
-        for key in (name_lookup_key(from_raw), name_lookup_key(sender_name)):
+        keys = (name_lookup_key(from_raw), name_lookup_key(sender_name))
+        for key in keys:
             if key and key not in mapping:
                 mapping[key] = email
     return mapping
@@ -293,7 +341,11 @@ def resolve_email(raw_email, raw_name, name_to_email):
     if email and "@" in email:
         return email
 
-    key = name_lookup_key(raw_email if not is_na(raw_email) else raw_name)
+    if is_na(raw_email):
+        lookup_raw = raw_name
+    else:
+        lookup_raw = raw_email
+    key = name_lookup_key(lookup_raw)
     if key and key in name_to_email:
         return name_to_email[key]
 
@@ -319,18 +371,27 @@ def explode_participant_links(df, name_to_email):
 
         from_email = resolve_email(row.from_email, row.sender_name, name_to_email)
         if from_email:
+            raw_name = str(row.from_email or row.sender_name or "")
             rows.append({
                 "message_id": msg_id,
                 "role": "from",
                 "email": from_email,
-                "raw_name": str(row.from_email or row.sender_name or ""),
+                "raw_name": raw_name,
                 "date_utc": dt,
             })
 
-        recv_parts = [p.strip() for p in str(row.receiver_names or "").split(",") if p.strip()]
+        recv_parts = []
+        for p in str(row.receiver_names or "").split(","):
+            p = p.strip()
+            if p:
+                recv_parts.append(p)
+
         to_list = parse_email_field(row.to_email)
         for j, raw in enumerate(to_list):
-            raw_name = recv_parts[j] if j < len(recv_parts) else raw
+            if j < len(recv_parts):
+                raw_name = recv_parts[j]
+            else:
+                raw_name = raw
             email = resolve_email(raw, raw_name, name_to_email)
             if email:
                 rows.append({
@@ -341,7 +402,8 @@ def explode_participant_links(df, name_to_email):
                     "date_utc": dt,
                 })
 
-        for raw in parse_email_field(row.cc):
+        cc_list = parse_email_field(row.cc)
+        for raw in cc_list:
             email = resolve_email(raw, raw, name_to_email)
             if email:
                 rows.append({
@@ -352,7 +414,8 @@ def explode_participant_links(df, name_to_email):
                     "date_utc": dt,
                 })
 
-        for raw in parse_email_field(row.bcc):
+        bcc_list = parse_email_field(row.bcc)
+        for raw in bcc_list:
             email = resolve_email(raw, raw, name_to_email)
             if email:
                 rows.append({
@@ -368,30 +431,56 @@ def explode_participant_links(df, name_to_email):
     return links
 
 
-def build_participants(links, canonical_map, *, participant_id_start: int = 1):
+def _score_display_name(n):
+    words = n.split()
+    penalty = 0
+    if len(words) > 1 and len(words[-1]) == 1:
+        penalty = 1
+    return (len(words) - penalty, len(n))
+
+
+def _best_name_from_series(series):
+    names = []
+    for n in series:
+        if n and not is_bad_display_name(n):
+            names.append(n)
+    if not names:
+        return ""
+    best = names[0]
+    best_score = _score_display_name(best)
+    for n in names[1:]:
+        score = _score_display_name(n)
+        if score > best_score:
+            best = n
+            best_score = score
+    return best
+
+
+def build_participants(links, canonical_map, participant_id_start=1):
     print("building participants...")
     links = links.copy()
-    links["email"] = links["email"].map(clean_email_address)
-    links["normalized_email"] = links["email"].map(lambda e: canonical_map.get(e, e))
 
-    links["display_name"] = links.apply(
-        lambda r: clean_display_name(r["raw_name"], r["normalized_email"]), axis=1
-    )
+    normalized_emails = []
+    for e in links["email"]:
+        cleaned = clean_email_address(e)
+        if cleaned in canonical_map:
+            normalized_emails.append(canonical_map[cleaned])
+        else:
+            normalized_emails.append(cleaned)
+    links["email"] = normalized_emails
+    links["normalized_email"] = normalized_emails
+
+    display_names = []
+    for i in range(len(links)):
+        raw_name = links.iloc[i]["raw_name"]
+        norm_email = links.iloc[i]["normalized_email"]
+        display_names.append(clean_display_name(raw_name, norm_email))
+    links["display_name"] = display_names
 
     ingested_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
-    def best_name(series):
-        names = [n for n in series if n and not is_bad_display_name(n)]
-        if not names:
-            return ""
-        def score(n):
-            words = n.split()
-            penalty = 1 if len(words[-1]) == 1 and len(words) > 1 else 0
-            return (len(words) - penalty, len(n))
-        return max(names, key=score)
-
     grouped = links.groupby("normalized_email", sort=True).agg(
-        display_name=("display_name", best_name),
+        display_name=("display_name", _best_name_from_series),
         raw_name=("raw_name", "first"),
         first_seen_date=("date_utc", "min"),
         last_seen_date=("date_utc", "max"),
@@ -399,12 +488,21 @@ def build_participants(links, canonical_map, *, participant_id_start: int = 1):
     ).reset_index()
 
     missing = grouped["display_name"].isna() | (grouped["display_name"] == "")
-    grouped.loc[missing, "display_name"] = grouped.loc[missing, "normalized_email"].map(name_from_local_part)
+    for idx in grouped.index[missing]:
+        norm = grouped.at[idx, "normalized_email"]
+        grouped.at[idx, "display_name"] = name_from_local_part(norm)
 
     start = int(participant_id_start)
-    grouped["participant_id"] = [f"P{start + i:04d}" for i in range(len(grouped))]
+    participant_ids = []
+    for i in range(len(grouped)):
+        participant_ids.append(f"P{start + i:04d}")
+    grouped["participant_id"] = participant_ids
     grouped["email_address"] = grouped["normalized_email"]
-    grouped["organization"] = grouped["normalized_email"].map(get_organization)
+
+    orgs = []
+    for e in grouped["normalized_email"]:
+        orgs.append(get_organization(e))
+    grouped["organization"] = orgs
     grouped["ingested_at"] = ingested_at
 
     participants_df = grouped[[
@@ -420,11 +518,28 @@ def build_participants(links, canonical_map, *, participant_id_start: int = 1):
 def build_message_participants(links, participants_df, canonical_map):
     print("building message_participants...")
     links = links.copy()
-    links["email"] = links["email"].map(clean_email_address)
-    links["normalized_email"] = links["email"].map(lambda e: canonical_map.get(e, e))
 
-    pid_map = dict(zip(participants_df["normalized_email"], participants_df["participant_id"]))
-    links["participant_id"] = links["normalized_email"].map(pid_map)
+    cleaned_emails = []
+    for e in links["email"]:
+        cleaned_emails.append(clean_email_address(e))
+    links["email"] = cleaned_emails
+
+    normalized_emails = []
+    for e in links["email"]:
+        if e in canonical_map:
+            normalized_emails.append(canonical_map[e])
+        else:
+            normalized_emails.append(e)
+    links["normalized_email"] = normalized_emails
+
+    pid_map = {}
+    for norm, pid in zip(participants_df["normalized_email"], participants_df["participant_id"]):
+        pid_map[norm] = pid
+
+    participant_ids = []
+    for norm in links["normalized_email"]:
+        participant_ids.append(pid_map.get(norm))
+    links["participant_id"] = participant_ids
     links = links.dropna(subset=["participant_id"])
 
     mp_df = links[["message_id", "participant_id", "role"]].drop_duplicates()
@@ -475,24 +590,23 @@ def build_threads(df, mp_df):
 
 
 def count_bad_names(series):
-    return sum(is_bad_display_name(str(x)) for x in series)
+    total = 0
+    for x in series:
+        if is_bad_display_name(str(x)):
+            total += 1
+    return total
 
 
 def verify_results(messages_df, threads_df, participants_df, mp_df, before_df=None):
 
-
     msg_threads = set(messages_df["thread_id"].dropna().unique())
     tbl_threads = set(threads_df["thread_id"].unique())
 
-
     msg_with_participant = mp_df["message_id"].nunique()
-
 
     dupes = mp_df.duplicated(subset=["message_id", "participant_id", "role"]).sum()
 
-
     bad_now = count_bad_names(participants_df["display_name"])
-
 
     if before_df is not None:
         bad_before = count_bad_names(before_df["display_name"])
@@ -501,23 +615,26 @@ def verify_results(messages_df, threads_df, participants_df, mp_df, before_df=No
 def print_before_after(before_df, after_df, n=30):
 
     before_df = before_df.copy()
-    before_df["_bad"] = before_df["display_name"].map(lambda x: is_bad_display_name(str(x)))
+    bad_flags = []
+    for x in before_df["display_name"]:
+        bad_flags.append(is_bad_display_name(str(x)))
+    before_df["_bad"] = bad_flags
     sample = before_df[before_df["_bad"]].head(n)
     if len(sample) < n:
-        sample = before_df.sample(min(n, len(before_df)), random_state=7)
+        sample_size = min(n, len(before_df))
+        sample = before_df.sample(sample_size, random_state=7)
 
     after_map = after_df.set_index("normalized_email")["display_name"].to_dict()
     for _, row in sample.iterrows():
         old = row["display_name"]
         new = after_map.get(row["normalized_email"], "?")
-  
+
 
 def generate_tables_from_df(
-    df: pd.DataFrame,
-    *,
-    participant_id_start: int = 1,
-    output_dir: str | None = None,
-    verbose: bool = True,
+    df,
+    participant_id_start=1,
+    output_dir=None,
+    verbose=True,
 ):
     """Build participants, message_participants, threads from in-memory message_table."""
     import logging
@@ -529,8 +646,13 @@ def generate_tables_from_df(
     df["date_utc"] = pd.to_datetime(df["date_utc"], errors="coerce", utc=True)
     name_to_email = collect_name_to_email(df)
     links = explode_participant_links(df, name_to_email)
-    canonical_map = build_canonical_map(links["email"].unique())
-    participants_df = build_participants(links, canonical_map, participant_id_start=participant_id_start)
+    unique_emails = links["email"].unique()
+    canonical_map = build_canonical_map(unique_emails)
+    participants_df = build_participants(
+        links,
+        canonical_map,
+        participant_id_start=participant_id_start,
+    )
     mp_df = build_message_participants(links, participants_df, canonical_map)
     threads_df = build_threads(df, mp_df)
     if output_dir:
@@ -547,4 +669,3 @@ def generate_tables_from_df(
             len(mp_df),
         )
     return threads_df, participants_df, mp_df
-

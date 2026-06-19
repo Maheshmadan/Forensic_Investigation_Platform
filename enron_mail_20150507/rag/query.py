@@ -23,7 +23,7 @@ _ROOT = Path(__file__).resolve().parents[1]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from database import get_connection, get_db_config, project_root  # noqa: E402
+from utils.database import get_connection, get_db_config, project_root  # noqa: E402
 
 PROJECT_ROOT = project_root()
 EFFECTIVE_BODY_CSV = PROJECT_ROOT / "effective_body.csv"

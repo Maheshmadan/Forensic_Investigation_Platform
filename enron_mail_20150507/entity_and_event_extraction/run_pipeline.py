@@ -2,7 +2,6 @@
 E-Discovery pipeline — execution order per spec Section 5.
 """
 
-from __future__ import annotations
 
 import json
 import logging
@@ -67,18 +66,18 @@ from .scoring import score_messages
 
 
 def process_messages(
-    message_df: pd.DataFrame,
-    entity_extractor: EntityExtractor,
-    event_extractor: EventExtractor,
-    event_describer: EventDescriptionService,
-    participants_df: pd.DataFrame,
-    by_email: dict,
-    msg_participants: pd.DataFrame,
-    output_dir: Path,
-    id_gen: IdGenerator,
+    message_df,
+    entity_extractor,
+    event_extractor,
+    event_describer,
+    participants_df,
+    by_email,
+    msg_participants,
+    output_dir,
+    id_gen,
     *,
-    write_csv: bool = False,
-) -> tuple[list[dict], list[dict], dict[str, str], dict[str, list[dict]]]:
+    write_csv=False,
+):
     extracted_at = now_utc()
     entity_saver = (
         IncrementalCsvSaver(output_dir / "entities.csv", ENTITY_COLUMNS) if write_csv else None
@@ -87,10 +86,10 @@ def process_messages(
         IncrementalCsvSaver(output_dir / "events.csv", EVENT_COLUMNS) if write_csv else None
     )
 
-    all_entities: list[dict] = []
-    all_events: list[dict] = []
-    message_text_lookup: dict[str, str] = {}
-    entities_by_message: dict[str, list[dict]] = defaultdict(list)
+    all_entities = []
+    all_events = []
+    message_text_lookup = {}
+    entities_by_message = defaultdict(list)
 
     skipped_tiny = skipped_empty = 0
     total = len(message_df)
@@ -157,7 +156,9 @@ def process_messages(
             all_entities.extend(entity_rows)
             entities_by_message[message_id].extend(entity_rows)
 
-        entity_ids = [e["entity_id"] for e in entity_rows]
+        entity_ids = []
+        for e in entity_rows:
+            entity_ids.append(e["entity_id"])
         event_rows = extract_events_for_message(
             text,
             row,
@@ -185,7 +186,7 @@ def process_messages(
     return all_entities, all_events, message_text_lookup, dict(entities_by_message)
 
 
-def backfill_events(events: list[dict], assignments: dict[str, dict]) -> None:
+def backfill_events(events, assignments):
     for ev in events:
         eid = ev.get("event_id", "")
         info = assignments.get(eid, {})
@@ -195,26 +196,26 @@ def backfill_events(events: list[dict], assignments: dict[str, dict]) -> None:
 
 
 def run_pipeline(
-    sample_rows: int | None = None,
-    output_dir: Path | None = None,
+    sample_rows=None,
+    output_dir=None,
     *,
-    message_df: pd.DataFrame | None = None,
-    participants_df: pd.DataFrame | None = None,
-    message_participants_df: pd.DataFrame | None = None,
-    generate_notes: bool = True,
-    use_groq_events: bool = True,
-    persist_db: bool = False,
-    skip_entities_db: bool = False,
-    full_entities_db: bool = False,
-    write_csv: bool = False,
-) -> Path:
+    message_df=None,
+    participants_df=None,
+    message_participants_df=None,
+    generate_notes=True,
+    use_groq_events=True,
+    persist_db=False,
+    skip_entities_db=False,
+    full_entities_db=False,
+    write_csv=False,
+):
     output_dir = output_dir or (Path(__file__).resolve().parents[1] / "data")
     repo_root = Path(__file__).resolve().parents[1]
     id_gen = IdGenerator()
 
     log.info("Entity pipeline: loading messages")
     if message_df is None:
-        from database import get_connection
+        from utils.database import get_connection
 
         from .data_loaders import load_messages_from_db
 
@@ -243,7 +244,7 @@ def run_pipeline(
         )
     else:
         log.info("Loading participants from database")
-        from database import get_connection
+        from utils.database import get_connection
         from .data_loaders import load_message_participants_from_db, load_participants_from_db
 
         conn = get_connection()
@@ -271,7 +272,7 @@ def run_pipeline(
         write_csv=write_csv,
     )
 
-    events_by_message: dict[str, list[dict]] = defaultdict(list)
+    events_by_message = defaultdict(list)
     for ev in events:
         events_by_message[ev.get("source_message_id", "")].append(ev)
 
@@ -344,10 +345,12 @@ def run_pipeline(
         len(evidence_chain_rows),
     )
 
-    notes: list[dict] = []
+    notes = []
     if generate_notes and cases:
         log.info("Analyst notes generation started")
-        entities_dict = {e["entity_id"]: e for e in entities}
+        entities_dict = {}
+        for e in entities:
+            entities_dict[e["entity_id"]] = e
         notes = generate_analyst_notes_for_cases(
             cases,
             evidence_links,
@@ -366,7 +369,10 @@ def run_pipeline(
             output_dir / "analyst_notes.csv", index=False
         )
 
-    chained = sum(1 for e in events if safe_str(e.get("event_chain_id")))
+    chained = 0
+    for e in events:
+        if safe_str(e.get("event_chain_id")):
+            chained += 1
     log.info(
         "Entity pipeline summary: cases=%s entities=%s events=%s evidence_links=%s "
         "triage_queue=%s notes=%s chained_events=%s/%s",

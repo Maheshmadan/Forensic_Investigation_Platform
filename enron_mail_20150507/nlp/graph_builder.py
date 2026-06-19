@@ -1,12 +1,3 @@
-"""
-Relationship graph - threads with more than N messages.
-Uses thread_data (legacy) or threads+messages when available.
-"""
-
-from __future__ import annotations
-
-from typing import Any
-
 import pandas as pd
 
 try:
@@ -15,7 +6,7 @@ except ImportError:
     nx = None
 
 
-def build_relationship_graph(conn, min_thread_messages: int = 3, max_nodes: int = 200) -> dict[str, Any]:
+def build_relationship_graph(conn, min_thread_messages=3, max_nodes=200):
     if nx is None:
         return {"error": "networkx not installed", "nodes": [], "edges": []}
 
@@ -45,8 +36,14 @@ def build_relationship_graph(conn, min_thread_messages: int = 3, max_nodes: int 
                 pid = p[:30]
                 G.add_node(pid, label=pid)
                 G.add_edge(pid, f"T{tid}")
-        nodes = [{"id": n, **G.nodes[n]} for n in G.nodes()]
-        edges = [{"source": u, "target": v} for u, v in G.edges()]
+        nodes = []
+        for n in G.nodes():
+            node_data = {"id": n}
+            node_data.update(G.nodes[n])
+            nodes.append(node_data)
+        edges = []
+        for u, v in G.edges():
+            edges.append({"source": u, "target": v})
         if len(nodes) > max_nodes:
             nodes = nodes[:max_nodes]
         return {
@@ -82,11 +79,27 @@ def build_relationship_graph(conn, min_thread_messages: int = 3, max_nodes: int 
         G.add_node(f"T{tid}", label=f"Thread {tid}")
         G.add_edge(f"P{pid}", f"T{tid}")
 
-    nodes = [{"id": n, **G.nodes[n]} for n in list(G.nodes())[:max_nodes]]
-    node_ids = {n["id"] for n in nodes}
-    edges = [{"source": u, "target": v} for u, v in G.edges() if u in node_ids and v in node_ids]
+    all_node_ids = list(G.nodes())
+    nodes = []
+    for n in all_node_ids[:max_nodes]:
+        node_data = {"id": n}
+        node_data.update(G.nodes[n])
+        nodes.append(node_data)
+    node_ids = set()
+    for n in nodes:
+        node_ids.add(n["id"])
+    edges = []
+    for u, v in G.edges():
+        if u in node_ids and v in node_ids:
+            edges.append({"source": u, "target": v})
+
+    if not df.empty:
+        thread_count = df["thread_id"].nunique()
+    else:
+        thread_count = 0
+
     return {
-        "thread_count": df["thread_id"].nunique() if not df.empty else 0,
+        "thread_count": thread_count,
         "node_count": len(nodes),
         "edge_count": len(edges),
         "nodes": nodes,

@@ -1,21 +1,27 @@
 import re
 import sys
+from pathlib import Path
 
 import pandas as pd
 
 from data_extraction.data_normalization import compact_clean_body, normalize_whitespace
 
-MESSAGE_TABLE_PATH = r"C:\Users\Mahesh A Madan\Downloads\enron_mail_20150507\message_table.csv"
-OUTPUT_PATH = r"C:\Users\Mahesh A Madan\Downloads\enron_mail_20150507\effective_body.csv"
+_ROOT = Path(__file__).resolve().parent.parent
+MESSAGE_TABLE_PATH = _ROOT / "message_table.csv"
+OUTPUT_PATH = _ROOT / "effective_body.csv"
 
 NA_VALUES = {"", "NA", "nan", "None", "none", "NaN"}
 
 
 def has_text(val):
-    if val is None or (isinstance(val, float) and pd.isna(val)):
+    if val is None:
+        return False
+    if isinstance(val, float) and pd.isna(val):
         return False
     s = str(val).strip()
-    if not s or s in NA_VALUES:
+    if not s:
+        return False
+    if s in NA_VALUES:
         return False
     return True
 
@@ -39,7 +45,9 @@ def parse_forward_meta(text):
         re.I,
     )
     if m:
-        return m.group(1).strip(), m.group(2).strip()
+        author = m.group(1).strip()
+        date_str = m.group(2).strip()
+        return author, date_str
 
     m = re.search(
         r"-----Original Message-----\s*From:\s*(.+?)\s+Sent:\s*(.+?)(?:\s+To:|\n)",
@@ -47,11 +55,15 @@ def parse_forward_meta(text):
         re.I | re.S,
     )
     if m:
-        return m.group(1).strip(), m.group(2).strip()
+        author = m.group(1).strip()
+        date_str = m.group(2).strip()
+        return author, date_str
 
     m = re.search(r"From:\s*(.+?)\s+Sent:\s*(.+?)(?:\s+To:|\n)", s, re.I | re.S)
     if m:
-        return m.group(1).strip(), m.group(2).strip()
+        author = m.group(1).strip()
+        date_str = m.group(2).strip()
+        return author, date_str
 
     return None, None
 
@@ -68,10 +80,9 @@ def parse_date_str(date_str):
 def build_effective_body(
     message_path=MESSAGE_TABLE_PATH,
     output_path=OUTPUT_PATH,
-    *,
-    df: pd.DataFrame | None = None,
-    drop_empty: bool = True,
-    verbose: bool = True,
+    df=None,
+    drop_empty=True,
+    verbose=True,
 ):
     if df is None:
         if verbose:
@@ -93,8 +104,11 @@ def build_effective_body(
     msg_index = df.set_index("message_id", drop=False)
 
     use_clean = df["clean_body"].apply(has_text)
-    df.loc[use_clean, "effective_body"] = df.loc[use_clean, "clean_body"].astype(str).str.strip()
-    df.loc[use_clean, "body_source"] = "clean_body"
+    clean_rows = df.loc[use_clean, "clean_body"]
+    for idx in clean_rows.index:
+        body_text = str(clean_rows.loc[idx]).strip()
+        df.at[idx, "effective_body"] = body_text
+        df.at[idx, "body_source"] = "clean_body"
     if verbose:
         print(f"pass 1 clean_body: {use_clean.sum()}")
 
@@ -210,7 +224,8 @@ def build_effective_body(
             continue
         body = compact_clean_body(raw)
         if not body:
-            body = compact_clean_body(normalize_whitespace(raw))
+            normalized = normalize_whitespace(raw)
+            body = compact_clean_body(normalized)
         if has_text(body):
             df.at[idx, "effective_body"] = body
             df.at[idx, "body_source"] = "raw_body_combined"
@@ -255,7 +270,8 @@ def build_effective_body(
             "forwarded_author",
             "source_author",
         ]
-        print(df[cols].sample(min(20, len(df)), random_state=42).to_string())
+        sample_size = min(20, len(df))
+        print(df[cols].sample(sample_size, random_state=42).to_string())
         print("\n========== SUMMARY ==========")
         print(f"Total rows processed: {len(df)}")
         print(f"Count using clean_body: {(df['body_source'] == 'clean_body').sum()}")
@@ -265,7 +281,10 @@ def build_effective_body(
         print(f"Count with forwarded_author parsed: {df['forwarded_author'].apply(has_text).sum()}")
         print(f"Rows dropped (no body): {dropped}")
         print("\nmessage_ids where effective_body is still empty (should be none):")
-        print(empty_ids if empty_ids else "[]")
+        if empty_ids:
+            print(empty_ids)
+        else:
+            print("[]")
 
     if output_path:
         if verbose:
@@ -277,8 +296,12 @@ def build_effective_body(
     return df
 
 
-def build_effective_body_from_dataframe(df: pd.DataFrame, *, drop_empty: bool = False) -> pd.DataFrame:
+def build_effective_body_from_dataframe(df, drop_empty=False):
     """In-memory effective_body for ingest orchestrator."""
-    return build_effective_body(df=df, output_path=None, drop_empty=drop_empty, verbose=False)
-
-
+    result = build_effective_body(
+        df=df,
+        output_path=None,
+        drop_empty=drop_empty,
+        verbose=False,
+    )
+    return result

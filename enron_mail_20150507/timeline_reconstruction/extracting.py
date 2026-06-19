@@ -10,7 +10,7 @@ _ROOT = Path(__file__).resolve().parents[1]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from database import get_engine as _shared_engine  # noqa: E402
+from utils.database import get_engine as _shared_engine  # noqa: E402
 
 logging.basicConfig(
     level=logging.INFO,
@@ -123,7 +123,7 @@ def get_evidence_for_case(engine, case_id):
 
 
 
-def _message_table_columns(engine) -> set[str]:
+def _message_table_columns(engine):
     q = text(
         """
         SELECT column_name FROM information_schema.columns
@@ -133,13 +133,13 @@ def _message_table_columns(engine) -> set[str]:
     return set(pd.read_sql(q, engine)["column_name"].tolist())
 
 
-def _message_table_has_legacy_schema(engine) -> bool:
+def _message_table_has_legacy_schema(engine):
     """Docker/wide schema uses sender/email_to; not normalization-aligned."""
     cols = _message_table_columns(engine)
     return "sender" in cols and "email_sender" not in cols and "from_email" not in cols
 
 
-def _message_table_has_canonical_schema(engine) -> bool:
+def _message_table_has_canonical_schema(engine):
     from schema.message_table import has_canonical_schema
 
     return has_canonical_schema(_message_table_columns(engine))
@@ -278,7 +278,7 @@ def get_attachments_for_case(engine, attachment_ids):
 
 
 
-def _parse_entity_id_list(val) -> list[str]:
+def _parse_entity_id_list(val):
     """Parse involved_entity_ids from DB (JSON array, Postgres array, or CSV)."""
     if val is None:
         return []
@@ -438,7 +438,7 @@ def extract_all_data_for_case(case_id):
     messages_df = get_messages_for_case(engine, message_ids)
     attachments_df = get_attachments_for_case(engine, attachment_ids)
 
-    all_entity_ids: list[str] = []
+    all_entity_ids = []
     if not events_df.empty and "involved_entity_ids" in events_df.columns:
         for val in events_df["involved_entity_ids"].dropna():
             all_entity_ids.extend(_parse_entity_id_list(val))

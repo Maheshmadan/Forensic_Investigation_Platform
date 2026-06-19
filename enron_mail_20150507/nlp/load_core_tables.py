@@ -1,10 +1,3 @@
-"""
-Load core CSV tables (participants, threads, messages via RAG loader, attachments)
-and link attachments to messages by normalized email_id / source_message_id.
-"""
-
-from __future__ import annotations
-
 import logging
 import re
 import sys
@@ -16,9 +9,8 @@ import psycopg2.extras
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
-
-from database import get_connection, init_schema, project_root  # noqa: E402
-from nlp.schema_migrations import ensure_core_migrations  # noqa: E402
+from utils.database import get_connection, init_schema, project_root  # noqa: E402
+from database_setup import ensure_core_migrations  # noqa: E402
 
 log = logging.getLogger(__name__)
 
@@ -31,11 +23,13 @@ ATTACHMENT_INDEX = (
 PDF_DIR = project_root() / "attachment_data" / "attachments" / "attachments"
 
 
-def normalize_source_message_id(val) -> str | None:
+def normalize_source_message_id(val):
     if val is None or (isinstance(val, float) and pd.isna(val)):
         return None
     s = str(val).strip().strip("<>").strip()
-    return s if s else None
+    if s:
+        return s
+    return None
 
 
 def parse_int_id(val):
@@ -43,14 +37,18 @@ def parse_int_id(val):
         return None
     s = str(val).strip()
     m = re.search(r"(\d+)$", s)
-    return int(m.group(1)) if m else None
+    if m:
+        return int(m.group(1))
+    return None
 
 
 def _safe_str(val):
     if val is None or (isinstance(val, float) and pd.isna(val)):
         return None
     s = str(val).strip()
-    return s if s and s.lower() not in ("nan", "none", "na") else None
+    if s and s.lower() not in ("nan", "none", "na"):
+        return s
+    return None
 
 
 def _parse_confidence(val):
@@ -80,7 +78,7 @@ def _parse_ts(val):
         return None
 
 
-def resolve_pdf_path(r: pd.Series) -> str | None:
+def resolve_pdf_path(r):
     """Prefer pdf_filename under attachment_data/attachments/attachments/."""
     name = _safe_str(r.get("pdf_filename"))
     if not name:
@@ -95,11 +93,14 @@ def resolve_pdf_path(r: pd.Series) -> str | None:
     hint = _safe_str(r.get("attachment_path"))
     if hint and Path(hint).is_file():
         return str(Path(hint).resolve())
-    return str(direct) if direct.suffix else None
+    if direct.suffix:
+        return str(direct)
+    return None
 
 
-def load_attachment_table(conn, path: Path | None = None) -> int:
-    path = path or ATTACHMENT_INDEX
+def load_attachment_table(conn, path=None):
+    if path is None:
+        path = ATTACHMENT_INDEX
     if not path.exists():
         log.warning("No attachment index at %s", path)
         return 0
@@ -148,7 +149,7 @@ def load_attachment_table(conn, path: Path | None = None) -> int:
     return len(rows)
 
 
-def link_attachments_to_messages(conn) -> dict[str, int]:
+def link_attachments_to_messages(conn):
     ensure_core_migrations(conn)
     with conn.cursor() as cur:
         cur.execute(
@@ -201,7 +202,7 @@ def link_attachments_to_messages(conn) -> dict[str, int]:
     return stats
 
 
-def load_rag_from_csv(limit: int | None = None) -> None:
+def load_rag_from_csv(limit=None):
     sys.path.insert(0, str(ROOT / "rag"))
     from query import get_conn, load_all_data  # type: ignore
 
@@ -214,14 +215,13 @@ def load_rag_from_csv(limit: int | None = None) -> None:
 
 def load_core_all(
     conn,
-    *,
-    rag_limit: int | None = None,
-    skip_rag: bool = False,
-    skip_attachments: bool = False,
-) -> dict:
+    rag_limit=None,
+    skip_rag=False,
+    skip_attachments=False,
+):
     init_schema(conn)
     ensure_core_migrations(conn)
-    out: dict = {}
+    out = {}
     if not skip_rag:
         load_rag_from_csv(limit=rag_limit)
         out["rag"] = "loaded"
@@ -231,7 +231,7 @@ def load_core_all(
     return out
 
 
-def main() -> int:
+def main():
     import argparse
     import json
 

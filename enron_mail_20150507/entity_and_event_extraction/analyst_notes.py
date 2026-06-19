@@ -1,9 +1,7 @@
-from __future__ import annotations
 
 import json
 import re
 import time
-from typing import Any
 from pathlib import Path
 import pandas as pd
 
@@ -13,12 +11,12 @@ from .pipeline_helpers import IdGenerator, now_utc, safe_str
 log = __import__("logging").getLogger("ediscovery.analyst_notes")
 
 
-def measure_groq_latency(client, model_name: str, n_trials: int = 3) -> tuple[float, list[float]]:
+def measure_groq_latency(client, model_name, n_trials=3):
     trial_prompt = (
         "You are an analyst. Respond with exactly one sentence summarising "
         "a fictional invoice dispute. No more than 20 words."
     )
-    latencies: list[float] = []
+    latencies = []
     print(f"[RATE LIMIT CALIBRATION] Sending {n_trials} trial requests...")
     for i in range(n_trials):
         t_start = time.time()
@@ -38,17 +36,16 @@ def measure_groq_latency(client, model_name: str, n_trials: int = 3) -> tuple[fl
             print(f"  Trial {i+1}: FAILED — {exc}")
         if i < n_trials - 1:
             time.sleep(2)
-    max_lat = max(latencies) if latencies else 3.0
+    if latencies:
+        max_lat = max(latencies)
+    else:
+        max_lat = 3.0
     sleep_interval = max(3.0, round(max_lat * 1.5, 1))
     print(f"[RATE LIMIT CALIBRATION] sleep_interval={sleep_interval}s")
     return sleep_interval, latencies
 
 
-def write_groq_calibration(
-    sleep_interval: float,
-    trial_latencies: list[float],
-    status: str = "ok",
-) -> None:
+def write_groq_calibration(sleep_interval, trial_latencies, status="ok"):
     cal_path = Path(__file__).resolve().parent / "outputs" / "groq_calibration.json"
     cal_path.parent.mkdir(parents=True, exist_ok=True)
     with open(cal_path, "w", encoding="utf-8") as f:
@@ -64,25 +61,36 @@ def write_groq_calibration(
 
 
 def build_analyst_note_prompt(
-    case: dict,
-    evidence_links: list[dict],
-    events_by_id: dict[str, dict],
-    entities_by_id: dict[str, dict],
-    messages_df: pd.DataFrame,
-    events_by_message: dict[str, list[dict]] | None = None,
-) -> str:
+    case,
+    evidence_links,
+    events_by_id,
+    entities_by_id,
+    messages_df,
+    events_by_message=None,
+):
     case_id = case.get("case_id", "")
-    elinks = [el for el in evidence_links if el.get("case_id") == case_id]
-    msg_ids = list({el.get("message_id") for el in elinks if el.get("message_id")})
+    elinks = []
+    for el in evidence_links:
+        if el.get("case_id") == case_id:
+            elinks.append(el)
+    msg_ids = []
+    seen_msg = set()
+    for el in elinks:
+        mid = el.get("message_id")
+        if mid and mid not in seen_msg:
+            seen_msg.add(mid)
+            msg_ids.append(mid)
 
-    threads: dict[str, list[str]] = {}
+    threads = {}
     for mid in msg_ids:
         m = messages_df[messages_df["message_id"].astype(str) == str(mid)]
         if m.empty:
             continue
         row = m.iloc[0]
         tid = safe_str(row.get("thread_id"))
-        threads.setdefault(tid, []).append(mid)
+        if tid not in threads:
+            threads[tid] = []
+        threads[tid].append(mid)
 
     blocks = []
     for tid, mids in threads.items():
@@ -111,11 +119,10 @@ def build_analyst_note_prompt(
                                 f"  Entity: {ent.get('normalized_value')} ({ent.get('entity_type')})"
                             )
             if events_by_message:
-                seen_events = {
-                    safe_str(el.get("event_id"))
-                    for el in elinks
-                    if el.get("message_id") == mid and safe_str(el.get("event_id"))
-                }
+                seen_events = set()
+                for el in elinks:
+                    if el.get("message_id") == mid and safe_str(el.get("event_id")):
+                        seen_events.add(safe_str(el.get("event_id")))
                 for ev in events_by_message.get(str(mid), []):
                     eid = safe_str(ev.get("event_id"))
                     if not eid or eid in seen_events:
@@ -158,17 +165,24 @@ VALID_NOTE_TYPES = (
 )
 
 
-def parse_note_response(raw: str) -> tuple[str, str]:
+def parse_note_response(raw):
     note_type = "Interpretation"
     note_text = raw.strip()
     m_type = re.search(r"note_type\s*:\s*([^\n\r]+)", raw, re.I)
     m_text = re.search(r"note_text\s*:\s*(.+)", raw, re.S | re.I)
     if m_type:
         candidate = m_type.group(1).strip().strip(".")
-        matched = next(
-            (t for t in VALID_NOTE_TYPES if t.lower() in candidate.lower()), None
-        )
-        note_type = matched or candidate.split()[0] if candidate else "Interpretation"
+        matched = None
+        for t in VALID_NOTE_TYPES:
+            if t.lower() in candidate.lower():
+                matched = t
+                break
+        if matched:
+            note_type = matched
+        elif candidate:
+            note_type = candidate.split()[0]
+        else:
+            note_type = "Interpretation"
     if m_text:
         note_text = m_text.group(1).strip()
     elif "note_type" in raw.lower():
@@ -177,7 +191,7 @@ def parse_note_response(raw: str) -> tuple[str, str]:
     return note_type, note_text
 
 
-def _ensure_msg_citation(note_text: str, case_msg_ids: list[str]) -> str:
+def _ensure_msg_citation(note_text, case_msg_ids):
     text = (note_text or "").strip()
     if "[MSG" in text:
         return text
@@ -185,32 +199,43 @@ def _ensure_msg_citation(note_text: str, case_msg_ids: list[str]) -> str:
     if bare:
         token = bare.group(1)
         return text.replace(token, f"[{token}]", 1)
-    cite = next((m for m in case_msg_ids if m), "")
+    cite = ""
+    for m in case_msg_ids:
+        if m:
+            cite = m
+            break
     if cite:
-        sep = " " if text and not text.endswith((".", " ")) else ""
+        if text and not text.endswith((".", " ")):
+            sep = " "
+        else:
+            sep = ""
         return f"{text}{sep}[{cite}]".strip()
     return text
 
 
 def generate_analyst_notes_for_cases(
-    cases: list[dict],
-    evidence_links: list[dict],
-    events: list[dict],
-    entities_by_id: dict[str, dict],
-    messages_df: pd.DataFrame,
-    id_gen: IdGenerator,
-) -> list[dict]:
+    cases,
+    evidence_links,
+    events,
+    entities_by_id,
+    messages_df,
+    id_gen,
+):
     groq = GroqClient()
-    events_by_id = {e["event_id"]: e for e in events}
-    events_by_message: dict[str, list[dict]] = {}
+    events_by_id = {}
+    for e in events:
+        events_by_id[e["event_id"]] = e
+    events_by_message = {}
     for ev in events:
         mid = safe_str(ev.get("source_message_id"))
-        events_by_message.setdefault(mid, []).append(ev)
-    notes: list[dict] = []
-    failed: list[dict] = []
+        if mid not in events_by_message:
+            events_by_message[mid] = []
+        events_by_message[mid].append(ev)
+    notes = []
+    failed = []
 
     sleep_interval = 3.0
-    trial_latencies: list[float] = []
+    trial_latencies = []
     cal_status = "unavailable"
     if groq.available:
         try:
@@ -250,12 +275,14 @@ def generate_analyst_notes_for_cases(
                 if text:
                     note_type, note_text = parse_note_response(text)
             if not note_text:
-                elink_ids = [
-                    safe_str(el.get("message_id"))
-                    for el in evidence_links
-                    if el.get("case_id") == cid and safe_str(el.get("message_id"))
-                ]
-                cite = elink_ids[0] if elink_ids else "MSG0000"
+                elink_ids = []
+                for el in evidence_links:
+                    if el.get("case_id") == cid and safe_str(el.get("message_id")):
+                        elink_ids.append(safe_str(el.get("message_id")))
+                if elink_ids:
+                    cite = elink_ids[0]
+                else:
+                    cite = "MSG0000"
                 note_text = (
                     f"Case {cid} ({case.get('case_category')}) contains "
                     f"{case.get('event_count', 0)} events across "
@@ -266,12 +293,16 @@ def generate_analyst_notes_for_cases(
             failed.append({"case_id": cid, "error": str(exc)})
             note_text = f"Automated note generation failed for {cid}: {exc}"
 
-        case_msg_ids = [
-            safe_str(el.get("message_id"))
-            for el in evidence_links
-            if el.get("case_id") == cid and safe_str(el.get("message_id"))
-        ]
+        case_msg_ids = []
+        for el in evidence_links:
+            if el.get("case_id") == cid and safe_str(el.get("message_id")):
+                case_msg_ids.append(safe_str(el.get("message_id")))
         note_text = _ensure_msg_citation(note_text, case_msg_ids)
+
+        if groq.available and note_text and not note_text.lower().startswith("automated note generation failed"):
+            groq_model_used = getattr(groq, "active_model", groq.model)
+        else:
+            groq_model_used = "template"
 
         notes.append(
             {
@@ -284,11 +315,7 @@ def generate_analyst_notes_for_cases(
                 "created_by": "system",
                 "created_at": now_utc(),
                 "is_privileged": False,
-                "groq_model_used": (
-                    getattr(groq, "active_model", groq.model)
-                    if (groq.available and note_text and not note_text.lower().startswith("automated note generation failed"))
-                    else "template"
-                ),
+                "groq_model_used": groq_model_used,
             }
         )
 
@@ -304,20 +331,21 @@ def generate_analyst_notes_for_cases(
 
 
 def _build_event_level_notes(
-    case_id: str,
-    case: dict,
-    events: list[dict],
-    events_by_id: dict[str, dict],
-    entities_by_id: dict[str, dict],
-    id_gen: IdGenerator,
-    groq: GroqClient,
-) -> list[dict]:
+    case_id,
+    case,
+    events,
+    events_by_id,
+    entities_by_id,
+    id_gen,
+    groq,
+):
     """One factual note per chain event, with event_id and a key entity_id filled."""
-    chain_events = [
-        ev for ev in events if safe_str(ev.get("event_chain_id")) == case_id
-    ]
+    chain_events = []
+    for ev in events:
+        if safe_str(ev.get("event_chain_id")) == case_id:
+            chain_events.append(ev)
     chain_events.sort(key=lambda e: safe_str(e.get("chain_position")) or "0")
-    notes: list[dict] = []
+    notes = []
     for ev in chain_events:
         eid = safe_str(ev.get("event_id"))
         if not eid:
@@ -362,13 +390,15 @@ def _build_event_level_notes(
     return notes
 
 
-def _parse_entity_ids(value: Any) -> list[str]:
+def _parse_entity_ids(value):
     if isinstance(value, list):
         return value
     if isinstance(value, str) and value.strip():
         try:
             p = json.loads(value)
-            return p if isinstance(p, list) else []
+            if isinstance(p, list):
+                return p
+            return []
         except json.JSONDecodeError:
             return []
     return []

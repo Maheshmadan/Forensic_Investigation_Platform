@@ -11,19 +11,27 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+_ROOT = Path(__file__).resolve().parents[1]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+from observability.tracker import get_tracker  # noqa: E402
+
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.2")
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.1-8b-instant")
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 
-INSUFFICIENT = "Insufficient evidence found in retrieved messages."
+INSUFFICIENT = "Insufficient evidence found in retrieved messages to answer the question."
 
 
 def format_citation(message_id, sender, sent_date):
     name = sender or "Unknown"
     d = str(sent_date)[:10] if sent_date else "unknown"
-    return f"[MSG{message_id}, {name}, {d}]"
+    mid = str(message_id or "")
+    if not mid.upper().startswith("MSG"):
+        mid = f"MSG{mid}"
+    return f"[{mid}, {name}, {d}]"
 
 
 def build_context(chunks, max_chars=6000):
@@ -53,23 +61,17 @@ def build_citation_lines(evidence, limit=8):
 
 def _build_prompt(query, context, cites):
     return (
-        "You are a forensic email investigator. Answer ONLY using the evidence below.\n"
-        "Do not invent facts. Cite sources as [MSG<id>, Name, YYYY-MM-DD].\n"
-        f"If the evidence does not answer the question, reply exactly:\n{INSUFFICIENT}\n\n"
+        "You are a forensic email investigator. Answer using ONLY the evidence below.\n"
+        "Do not invent facts. Cite sources as [MSG####, Name, YYYY-MM-DD].\n"
+        "If the question quotes facts from an email, explain what the evidence says about those facts "
+        "(who, what company, volumes, dates, and reasons if stated).\n"
+        "Use the highest-scoring chunk first. Ignore unrelated chunks.\n"
+        f"Reply with {INSUFFICIENT!r} ONLY if none of the evidence is relevant to the question.\n\n"
         f"QUESTION: {query}\n\n"
         f"EVIDENCE:\n{context}\n\n"
         f"AVAILABLE CITATIONS:\n{cites}\n\n"
         "ANSWER:"
     )
-
-
-def _get_obs_manager():
-    root = Path(__file__).resolve().parents[1]
-    if str(root) not in sys.path:
-        sys.path.insert(0, str(root))
-    from observability.mlflow_manager import get_manager
-
-    return get_manager()
 
 
 def _call_ollama(prompt):
@@ -83,11 +85,10 @@ def _call_ollama(prompt):
         if r.status_code == 200:
             text = (r.json().get("response") or "").strip()
             if text:
-                elapsed = time.perf_counter() - t0
-                _get_obs_manager().log_llm_usage(
+                get_tracker().log_llm_usage(
                     model_name=OLLAMA_MODEL,
                     provider="ollama",
-                    inference_time_sec=elapsed,
+                    inference_time_sec=time.perf_counter() - t0,
                 )
                 return text
     except Exception:
@@ -116,13 +117,11 @@ def _call_groq(prompt):
             text = (data["choices"][0]["message"]["content"] or "").strip()
             if text:
                 usage = data.get("usage") or {}
-                pt = int(usage.get("prompt_tokens") or 0)
-                ct = int(usage.get("completion_tokens") or 0)
-                _get_obs_manager().log_llm_usage(
+                get_tracker().log_llm_usage(
                     model_name=GROQ_MODEL,
                     provider="groq",
-                    prompt_tokens=pt,
-                    completion_tokens=ct,
+                    prompt_tokens=int(usage.get("prompt_tokens") or 0),
+                    completion_tokens=int(usage.get("completion_tokens") or 0),
                     inference_time_sec=time.perf_counter() - t0,
                 )
                 return text
@@ -146,12 +145,11 @@ def generate_answer(query, chunks, evidence, mode=None):
 
     prompt = _build_prompt(query, context, cites)
     mode = (mode or os.getenv("RAG_LLM_MODE", "none")).lower()
-
-    mgr = _get_obs_manager()
+    tracker = get_tracker()
     model_name = GROQ_MODEL if mode == "groq" else OLLAMA_MODEL
     provider = mode if mode in ("groq", "ollama") else "auto"
 
-    with mgr.llm_call(model_name=model_name, provider=provider, params={"query_len": len(query)}):
+    with tracker.llm_call(model_name=model_name, provider=provider, params={"query_len": len(query)}):
         if mode == "groq":
             ans = _call_groq(prompt)
             if ans:

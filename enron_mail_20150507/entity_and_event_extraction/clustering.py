@@ -1,11 +1,9 @@
 
 
-from __future__ import annotations
 
 import json
 import re
 from collections import defaultdict
-from typing import Any
 
 import pandas as pd
 
@@ -23,24 +21,33 @@ from .data_loaders import build_person_identity_index, clean_email, flatten_emai
 from .pipeline_helpers import IdGenerator, now_utc, parse_date, safe_str
 
 
-def _parse_entity_ids(value: Any) -> set[str]:
+def _parse_entity_ids(value):
     if isinstance(value, list):
-        return {str(x) for x in value if x}
+        result = set()
+        for x in value:
+            if x:
+                result.add(str(x))
+        return result
     if isinstance(value, str) and value.strip():
         try:
             p = json.loads(value)
-            return {str(x) for x in p} if isinstance(p, list) else set()
+            if isinstance(p, list):
+                result = set()
+                for x in p:
+                    result.add(str(x))
+                return result
+            return set()
         except json.JSONDecodeError:
-            return {v.strip() for v in value.split(",") if v.strip()}
+            result = set()
+            for v in value.split(","):
+                v = v.strip()
+                if v:
+                    result.add(v)
+            return result
     return set()
 
 
-def _participant_pair(
-    from_email: str,
-    to_email: str,
-    by_email: dict | None = None,
-    identity_index: dict[str, str] | None = None,
-) -> tuple[str, str]:
+def _participant_pair(from_email, to_email, by_email=None, identity_index=None):
     a = flatten_email_field(from_email)
     b = flatten_email_field(to_email)
     if not a or not b or "@" not in a or "@" not in b:
@@ -52,11 +59,7 @@ def _participant_pair(
     return tuple(sorted([a, b]))
 
 
-def _person_key(
-    email: str,
-    by_email: dict | None,
-    identity_index: dict[str, str] | None,
-) -> str:
+def _person_key(email, by_email, identity_index):
     """Resolve an email to a canonical person key (participant_id or identity key)."""
     email = flatten_email_field(safe_str(email))
     if not email or "@" not in email:
@@ -68,12 +71,8 @@ def _person_key(
     return email
 
 
-def _distinct_participants(
-    group: pd.DataFrame,
-    by_email: dict | None = None,
-    identity_index: dict[str, str] | None = None,
-) -> int:
-    keys: set[str] = set()
+def _distinct_participants(group, by_email=None, identity_index=None):
+    keys = set()
     for _, r in group.iterrows():
         for field in (r.get("from_email"), r.get("to_email")):
             key = _person_key(field, by_email, identity_index)
@@ -82,7 +81,7 @@ def _distinct_participants(
     return len(keys)
 
 
-def _merge_events_messages(events: list[dict], message_df: pd.DataFrame) -> pd.DataFrame:
+def _merge_events_messages(events, message_df):
     msg = message_df.set_index("message_id", drop=False)
     rows = []
     for e in events:
@@ -102,7 +101,7 @@ def _merge_events_messages(events: list[dict], message_df: pd.DataFrame) -> pd.D
     return pd.DataFrame(rows)
 
 
-def _dialogue_ratio(msgs: pd.DataFrame) -> float:
+def _dialogue_ratio(msgs):
     if len(msgs) < 2:
         return 0.0
     msgs = msgs.sort_values("date_utc")
@@ -118,35 +117,51 @@ def _dialogue_ratio(msgs: pd.DataFrame) -> float:
     return hits / (len(msgs) - 1)
 
 
-def _topic_score(group: pd.DataFrame, keywords: list[str]) -> float:
+def _topic_score(group, keywords):
     if group["thread_id_msg"].nunique() == 1:
         return 1.0
-    kws = [k.lower() for k in keywords]
-    texts = [safe_str(x).lower() for x in group.get("event_description", [])]
+    kws = []
+    for k in keywords:
+        kws.append(k.lower())
+    texts = []
+    for x in group.get("event_description", []):
+        texts.append(safe_str(x).lower())
     if len(texts) < 2:
         combined = " ".join(texts)
-        return sum(1 for k in kws if k in combined) / max(len(kws), 1)
+        hit_count = 0
+        for k in kws:
+            if k in combined:
+                hit_count += 1
+        return hit_count / max(len(kws), 1)
 
-    scores: list[float] = []
+    scores = []
     for i in range(len(texts) - 1):
         for j in range(i + 1, len(texts)):
-            union = {k for k in kws if k in texts[i] or k in texts[j]}
+            union = set()
+            for k in kws:
+                if k in texts[i] or k in texts[j]:
+                    union.add(k)
             if not union:
                 scores.append(0.0)
                 continue
-            shared = sum(1 for k in kws if k in texts[i] and k in texts[j])
+            shared = 0
+            for k in kws:
+                if k in texts[i] and k in texts[j]:
+                    shared += 1
             scores.append(shared / len(union))
-    return sum(scores) / len(scores) if scores else 0.0
+    if scores:
+        return sum(scores) / len(scores)
+    return 0.0
 
 
-def _time_score_and_splits(group: pd.DataFrame) -> tuple[float, list[pd.DataFrame]]:
+def _time_score_and_splits(group):
     group = group.copy()
     group["_dt"] = group["date_utc"].apply(lambda x: parse_date(x))
     group = group.dropna(subset=["_dt"]).sort_values("_dt")
     if group.empty:
         return 0.4, [group]
 
-    subchains: list[pd.DataFrame] = []
+    subchains = []
     current = [group.iloc[0]]
     for i in range(1, len(group)):
         gap = (group.iloc[i]["_dt"] - group.iloc[i - 1]["_dt"]).days
@@ -161,11 +176,14 @@ def _time_score_and_splits(group: pd.DataFrame) -> tuple[float, list[pd.DataFram
     dts = group["_dt"].tolist()
     for i in range(1, len(dts)):
         max_gap = max(max_gap, (dts[i] - dts[i - 1]).days)
-    tscore = 1.0 if max_gap <= MAX_CHAIN_GAP_DAYS else 0.4
+    if max_gap <= MAX_CHAIN_GAP_DAYS:
+        tscore = 1.0
+    else:
+        tscore = 0.4
     return tscore, subchains
 
 
-def _cluster_metrics(group: pd.DataFrame, template_keywords: list[str]) -> dict[str, float]:
+def _cluster_metrics(group, template_keywords):
     pairs = set()
     for _, r in group.iterrows():
         p = _participant_pair(r.get("from_email", ""), r.get("to_email", ""))
@@ -198,11 +216,7 @@ def _cluster_metrics(group: pd.DataFrame, template_keywords: list[str]) -> dict[
     }
 
 
-def _template_keyword_score(
-    group: pd.DataFrame,
-    template: dict,
-    message_df: pd.DataFrame,
-) -> float:
+def _template_keyword_score(group, template, message_df):
     from .pipeline_helpers import compute_keyword_score
 
     kws = template["allegation_keywords"]
@@ -213,23 +227,30 @@ def _template_keyword_score(
             bodies.append(safe_str(m.iloc[0].get("effective_body")).lower())
             bodies.append(safe_str(m.iloc[0].get("subject")).lower())
     combined = " ".join(bodies)
-    kws_lower = [k.lower() for k in kws]
-    hits = sum(1 for k in kws_lower if k in combined)
+    kws_lower = []
+    for k in kws:
+        kws_lower.append(k.lower())
+    hits = 0
+    for k in kws_lower:
+        if k in combined:
+            hits += 1
     return max(compute_keyword_score(combined, kws_lower), hits / max(len(kws_lower), 1))
 
 
-def _template_relevance(
-    group: pd.DataFrame,
-    template: dict,
-    message_df: pd.DataFrame,
-) -> float:
+def _template_relevance(group, template, message_df):
     keyword_score = _template_keyword_score(group, template, message_df)
 
     incident = parse_date(template["incident_date"])
-    times = [parse_date(d) for d in group["date_utc"]]
-    times = [t for t in times if t]
+    times = []
+    for d in group["date_utc"]:
+        t = parse_date(d)
+        if t:
+            times.append(t)
     if times and incident:
-        avg_days = sum(abs((t - incident).days) for t in times) / len(times)
+        total_days = 0
+        for t in times:
+            total_days += abs((t - incident).days)
+        avg_days = total_days / len(times)
         if avg_days <= 7:
             time_score = 1.0
         elif avg_days <= 30:
@@ -251,11 +272,11 @@ def _template_relevance(
     return 0.40 * keyword_score + 0.35 * person_score + 0.25 * time_score
 
 
-def dialogue_ratio_high(group: pd.DataFrame) -> bool:
+def dialogue_ratio_high(group):
     return _dialogue_ratio(group) >= 0.3
 
 
-def _email_local_name(email_field: str, by_email: dict | None = None) -> str:
+def _email_local_name(email_field, by_email=None):
     email = flatten_email_field(email_field)
     if not email or "@" not in email:
         return ""
@@ -267,25 +288,27 @@ def _email_local_name(email_field: str, by_email: dict | None = None) -> str:
     return local.replace(".", " ").replace("_", " ").title()
 
 
-def _auto_case_name(group: pd.DataFrame, top_keyword: str, by_email: dict | None = None) -> str:
-    names: list[str] = []
+def _auto_case_name(group, top_keyword, by_email=None):
+    names = []
     for _, r in group.iterrows():
         for field in (r.get("from_email"), r.get("to_email")):
             name = _email_local_name(safe_str(field), by_email)
             if name and name not in names:
                 names.append(name)
-    p1 = names[0] if names else "Unknown"
-    p2 = names[1] if len(names) > 1 else "Unknown"
+    if names:
+        p1 = names[0]
+    else:
+        p1 = "Unknown"
+    if len(names) > 1:
+        p2 = names[1]
+    else:
+        p2 = "Unknown"
     if p1.lower() == p2.lower():
         p2 = "Counterparty"
     return f"{p1}-{p2} {top_keyword.title()}"
 
 
-def _group_template_fit(
-    group: pd.DataFrame,
-    template: dict,
-    message_df: pd.DataFrame,
-) -> tuple[dict[str, float], float, float]:
+def _group_template_fit(group, template, message_df):
     """Return (metrics, keyword_score, relevance) for a group against one template."""
     metrics = _cluster_metrics(group, template["allegation_keywords"])
     keyword_score = _template_keyword_score(group, template, message_df)
@@ -293,9 +316,7 @@ def _group_template_fit(
     return metrics, keyword_score, relevance
 
 
-def _template_accepts(
-    metrics: dict[str, float], keyword_score: float, relevance: float
-) -> bool:
+def _template_accepts(metrics, keyword_score, relevance):
     """A group fits a template only if it clusters, is on-topic, and is relevant.
 
     The previous logic used max(relevance, cluster_score), which let a chain with
@@ -309,13 +330,10 @@ def _template_accepts(
     )
 
 
-def _pick_best_template(
-    group: pd.DataFrame,
-    message_df: pd.DataFrame,
-) -> tuple[dict | None, dict[str, float] | None, float]:
+def _pick_best_template(group, message_df):
     """Return (template, metrics, relevance) for the single best-matching category."""
-    best_template: dict | None = None
-    best_metrics: dict[str, float] | None = None
+    best_template = None
+    best_metrics = None
     best_rel = 0.0
 
     for template in CASE_TEMPLATES:
@@ -330,11 +348,15 @@ def _pick_best_template(
     return best_template, best_metrics, best_rel
 
 
-def _chain_within_template_dates(sub: pd.DataFrame, template: dict) -> bool:
+def _chain_within_template_dates(sub, template):
     """Reject chains whose dates fall entirely outside the template window."""
     range_start = parse_date(template.get("date_range_start", ""))
     range_end = parse_date(template.get("date_range_end", ""))
-    dts = [parse_date(d) for d in sub["date_utc"] if parse_date(d)]
+    dts = []
+    for d in sub["date_utc"]:
+        parsed = parse_date(d)
+        if parsed:
+            dts.append(parsed)
     if not dts:
         return False
     chain_start = min(dts)
@@ -347,19 +369,24 @@ def _chain_within_template_dates(sub: pd.DataFrame, template: dict) -> bool:
 
 
 def _create_case_from_group(
-    group: pd.DataFrame,
-    template: dict,
-    metrics: dict[str, float],
-    message_df: pd.DataFrame,
-    id_gen: IdGenerator,
-    created: str,
-    detected_by: str,
-    assigned_events: set[str],
-    by_email: dict | None = None,
-    identity_index: dict[str, str] | None = None,
-) -> tuple[dict[str, Any] | None, dict[str, dict[str, Any]]]:
-    event_ids = [safe_str(e) for e in group["event_id"].tolist()]
-    unassigned = [eid for eid in event_ids if eid and eid not in assigned_events]
+    group,
+    template,
+    metrics,
+    message_df,
+    id_gen,
+    created,
+    detected_by,
+    assigned_events,
+    by_email=None,
+    identity_index=None,
+):
+    event_ids = []
+    for e in group["event_id"].tolist():
+        event_ids.append(safe_str(e))
+    unassigned = []
+    for eid in event_ids:
+        if eid and eid not in assigned_events:
+            unassigned.append(eid)
     if len(unassigned) < MIN_CHAIN_EVENTS:
         return None, {}
 
@@ -379,9 +406,17 @@ def _create_case_from_group(
         return None, {}
 
     case_id = id_gen.next_case()
-    dts = [parse_date(d) for d in sub["date_utc"] if parse_date(d)]
-    date_start = min(dts).date().isoformat() if dts else ""
-    date_end = max(dts).date().isoformat() if dts else ""
+    dts = []
+    for d in sub["date_utc"]:
+        parsed = parse_date(d)
+        if parsed:
+            dts.append(parsed)
+    if dts:
+        date_start = min(dts).date().isoformat()
+        date_end = max(dts).date().isoformat()
+    else:
+        date_start = ""
+        date_end = ""
 
     top_kw = template["allegation_keywords"][0]
     if metrics["cluster_score"] >= 0.70 and metrics.get("dialogue_ratio", 0) > 0:
@@ -414,11 +449,12 @@ def _create_case_from_group(
         "event_count": len(unassigned),
     }
 
-    assignments: dict[str, dict[str, Any]] = {}
+    assignments = {}
     sub_sorted = sub.copy()
     sub_sorted["_sort_ts"] = sub_sorted["date_utc"].astype(str)
     sub_sorted = sub_sorted.sort_values("_sort_ts")
-    for pos, (_, erow) in enumerate(sub_sorted.iterrows(), start=1):
+    pos = 1
+    for _, erow in sub_sorted.iterrows():
         eid = safe_str(erow["event_id"])
         if not eid:
             continue
@@ -427,16 +463,12 @@ def _create_case_from_group(
             "chain_position": pos,
         }
         assigned_events.add(eid)
+        pos += 1
 
     return case_row, assignments
 
 
-def run_clustering(
-    events: list[dict],
-    message_df: pd.DataFrame,
-    id_gen: IdGenerator,
-    by_email: dict[str, dict[str, str]] | None = None,
-) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+def run_clustering(events, message_df, id_gen, by_email=None):
     """
     Returns (case_rows, event_id -> {event_chain_id, chain_position}).
     One row per discovered chain; multiple rows may share the same case_category.
@@ -448,14 +480,18 @@ def run_clustering(
     if ev_df.empty:
         return [], {}
 
-    case_rows: list[dict[str, Any]] = []
-    event_assignments: dict[str, dict[str, Any]] = {}
-    assigned_events: set[str] = set()
+    case_rows = []
+    event_assignments = {}
+    assigned_events = set()
     created = now_utc()
-    by_email = by_email or {}
-    identity_index = build_person_identity_index(by_email) if by_email else {}
+    if not by_email:
+        by_email = {}
+    if by_email:
+        identity_index = build_person_identity_index(by_email)
+    else:
+        identity_index = {}
 
-    def try_add_group(group: pd.DataFrame, detected_by: str) -> None:
+    def try_add_group(group, detected_by):
         template, metrics, _rel = _pick_best_template(group, message_df)
         if not template or not metrics:
             return
@@ -475,7 +511,7 @@ def run_clustering(
             case_rows.append(case_row)
             event_assignments.update(assignments)
 
-    pair_groups: dict[tuple, list[int]] = defaultdict(list)
+    pair_groups = defaultdict(list)
     for idx, row in ev_df.iterrows():
         p = _participant_pair(
             row.get("from_email", ""),
@@ -505,16 +541,21 @@ def run_clustering(
 
     if not case_rows and len(ev_df) >= 2:
         for template in CASE_TEMPLATES:
-            kws = [k.lower() for k in template["allegation_keywords"]]
+            kws = []
+            for k in template["allegation_keywords"]:
+                kws.append(k.lower())
 
-            def _row_hits(row: pd.Series) -> bool:
+            def _row_hits(row):
                 text = safe_str(row.get("event_description")).lower()
                 mid = safe_str(row.get("source_message_id"))
                 m = message_df[message_df["message_id"].astype(str) == mid]
                 if not m.empty:
                     text += " " + safe_str(m.iloc[0].get("effective_body")).lower()
                     text += " " + safe_str(m.iloc[0].get("subject")).lower()
-                return any(k in text for k in kws)
+                for k in kws:
+                    if k in text:
+                        return True
+                return False
 
             matching = ev_df[ev_df.apply(_row_hits, axis=1)]
             if len(matching) < 2:
@@ -547,8 +588,10 @@ def run_clustering(
 
     if not case_rows:
         for template in CASE_TEMPLATES:
-            kws = [k.lower() for k in template["allegation_keywords"]]
-            hit_idx: list[int] = []
+            kws = []
+            for k in template["allegation_keywords"]:
+                kws.append(k.lower())
+            hit_idx = []
             for idx, row in ev_df.iterrows():
                 text = safe_str(row.get("event_description")).lower()
                 mid = safe_str(row.get("source_message_id"))
@@ -556,7 +599,12 @@ def run_clustering(
                 if not m.empty:
                     text += " " + safe_str(m.iloc[0].get("effective_body")).lower()
                     text += " " + safe_str(m.iloc[0].get("subject")).lower()
-                if any(k in text for k in kws):
+                matched = False
+                for k in kws:
+                    if k in text:
+                        matched = True
+                        break
+                if matched:
                     hit_idx.append(idx)
             if len(hit_idx) < 2:
                 continue
@@ -584,7 +632,9 @@ def run_clustering(
                     case_rows.append(case_row)
                     event_assignments.update(assignments)
 
-    categories = {c["case_category"] for c in case_rows}
+    categories = set()
+    for c in case_rows:
+        categories.add(c["case_category"])
     print(
         f"Clustering: created {len(case_rows)} case chains from {len(events)} events "
         f"({len(categories)} categories)"

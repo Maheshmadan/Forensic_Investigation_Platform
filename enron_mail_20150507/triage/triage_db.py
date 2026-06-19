@@ -1,10 +1,8 @@
-from __future__ import annotations
-
+import argparse
+import json
 import logging
-import os
 import sys
 from pathlib import Path
-from typing import Any
 
 import yaml
 from dotenv import load_dotenv
@@ -17,115 +15,40 @@ if str(_ROOT) not in sys.path:
 load_dotenv(_ROOT / ".env")
 load_dotenv()
 
-from database import db_cursor, get_connection, get_db_config  # noqa: E402,F401
+from utils.database import db_cursor, get_connection, get_db_config  # noqa: E402,F401
+from database_setup import TRIAGE_DDL, ensure_triage_table as _ensure_triage_table  # noqa: E402
+from database_setup.schema import _triage_pk_is_text  # noqa: E402
 
 _CONFIG_PATH = Path(__file__).resolve().parent / "config.yaml"
 
-
-def load_config() -> dict[str, Any]:
-    with open(_CONFIG_PATH, encoding="utf-8") as f:
-        cfg = yaml.safe_load(f)
-    cfg["db_password"] = os.getenv("DB_PASSWORD", os.getenv("POSTGRES_PASSWORD", ""))
-    cfg["db_host"] = os.getenv("DB_HOST", cfg.get("db_host", "127.0.0.1"))
-    cfg["db_port"] = os.getenv("DB_PORT", cfg.get("db_port", "5432"))
-    cfg["db_name"] = os.getenv("DB_NAME", cfg.get("db_name", "forensic_data"))
-    cfg["db_user"] = os.getenv("DB_USER", cfg.get("db_user", "postgres"))
-    return cfg
-
-
-# message_id / thread_id = CSV source strings (MSG0003, THR0002)
-# message_id_int / thread_id_int = joins to messages & embeddings tables
-TRIAGE_DDL = """
-CREATE TABLE IF NOT EXISTS triage (
-    message_id              TEXT PRIMARY KEY,
-    thread_id               TEXT NOT NULL,
-    source_message_id       TEXT,
-    message_id_int          INTEGER,
-    thread_id_int           INTEGER NOT NULL,
-    effective_body          TEXT,
-    effective_body_source   TEXT,
-    triage_label            TEXT,
-    priority_score          DOUBLE PRECISION,
-    keyword_score           DOUBLE PRECISION,
-    key_person_flag         INTEGER DEFAULT 0,
-    time_proximity_score    DOUBLE PRECISION,
-    frequency_anomaly_score DOUBLE PRECISION,
-    duplicate_count         INTEGER DEFAULT 0,
-    cluster_id              TEXT,
-    is_cluster_representative BOOLEAN DEFAULT FALSE,
-    is_duplicate            BOOLEAN DEFAULT FALSE,
-    processed_at            TIMESTAMP
-);
-
-CREATE INDEX IF NOT EXISTS idx_triage_thread_id_int ON triage(thread_id_int);
-CREATE INDEX IF NOT EXISTS idx_triage_thread ON triage(thread_id);
-CREATE INDEX IF NOT EXISTS idx_triage_message_id_int ON triage(message_id_int);
-CREATE INDEX IF NOT EXISTS idx_triage_cluster ON triage(cluster_id);
-CREATE INDEX IF NOT EXISTS idx_triage_label ON triage(triage_label);
+TRIAGE_COLUMNS = """
+    t.message_id, t.thread_id, t.triage_label, t.priority_score,
+    t.keyword_score, t.key_person_flag, t.time_proximity_score,
+    t.frequency_anomaly_score, t.duplicate_count, t.cluster_id,
+    t.is_cluster_representative, t.effective_body_source, t.processed_at
 """
 
 
-def _triage_pk_is_text(conn) -> bool:
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            SELECT data_type FROM information_schema.columns
-            WHERE table_schema = 'public' AND table_name = 'triage'
-              AND column_name = 'message_id'
-            """
-        )
-        row = cur.fetchone()
-    return row is not None and row[0] == "text"
+def load_config():
+    with open(_CONFIG_PATH, encoding="utf-8") as f:
+        cfg = yaml.safe_load(f) or {}
+    db = get_db_config()
+    cfg.update({
+        "db_host": db["host"],
+        "db_port": db["port"],
+        "db_name": db["dbname"],
+        "db_user": db["user"],
+        "db_password": db["password"],
+    })
+    return cfg
 
 
-def ensure_triage_table(conn, *, migrate_schema: bool = True) -> None:
-    """Create triage if missing and add new columns. Never DROP or TRUNCATE."""
-    with conn.cursor() as cur:
-        cur.execute(TRIAGE_DDL)
-    conn.commit()
-
-    if migrate_schema and not _triage_pk_is_text(conn):
-        log.error(
-            "triage.message_id is not TEXT; append-only policy forbids dropping the table. "
-            "Migrate manually in a separate maintenance window if required."
-        )
-        return
-
-    extra: dict[str, str] = {
-        "source_message_id": "TEXT",
-        "message_id_int": "INTEGER",
-        "thread_id_int": "INTEGER",
-        "effective_body": "TEXT",
-        "effective_body_source": "TEXT",
-        "triage_label": "TEXT",
-        "priority_score": "DOUBLE PRECISION",
-        "keyword_score": "DOUBLE PRECISION",
-        "key_person_flag": "INTEGER DEFAULT 0",
-        "time_proximity_score": "DOUBLE PRECISION",
-        "frequency_anomaly_score": "DOUBLE PRECISION",
-        "duplicate_count": "INTEGER DEFAULT 0",
-        "cluster_id": "TEXT",
-        "is_cluster_representative": "BOOLEAN DEFAULT FALSE",
-        "is_duplicate": "BOOLEAN DEFAULT FALSE",
-        "processed_at": "TIMESTAMP",
-    }
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            SELECT column_name FROM information_schema.columns
-            WHERE table_schema = 'public' AND table_name = 'triage'
-            """
-        )
-        existing = {r[0] for r in cur.fetchall()}
-        for col, definition in extra.items():
-            if col not in existing:
-                cur.execute(f"ALTER TABLE triage ADD COLUMN IF NOT EXISTS {col} {definition}")
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_triage_thread_id_int ON triage(thread_id_int)")
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_triage_message_id_int ON triage(message_id_int)")
-    conn.commit()
+def ensure_triage_table(conn, migrate_schema=True):
+    """Compatibility wrapper; table creation lives in database_setup."""
+    _ensure_triage_table(conn, migrate_schema=migrate_schema)
 
 
-def print_triage_schema(conn) -> None:
+def print_triage_schema(conn):
     with db_cursor(conn) as cur:
         cur.execute(
             """
@@ -135,17 +58,163 @@ def print_triage_schema(conn) -> None:
             ORDER BY ordinal_position
             """
         )
-        for row in cur.fetchall():
+        rows = cur.fetchall()
+        for row in rows:
             print(f"  {row['column_name']}: {row['data_type']}")
 
 
-def project_root(cfg: dict[str, Any] | None = None) -> Path:
-    c = cfg or load_config()
-    return Path(c.get("project_root", Path(__file__).resolve().parents[1]))
+def project_root(cfg=None):
+    from utils.database import project_root as db_project_root
+
+    if cfg is None:
+        c = load_config()
+    else:
+        c = cfg
+    if c.get("project_root"):
+        return Path(c["project_root"])
+    return db_project_root()
 
 
-def effective_body_csv_path(cfg: dict[str, Any] | None = None) -> Path:
-    c = cfg or load_config()
+def effective_body_csv_path(cfg=None):
+    if cfg is None:
+        c = load_config()
+    else:
+        c = cfg
     root = project_root(c)
     name = c.get("effective_body_csv", "effective_body.csv")
     return root / name
+
+
+def print_rows(rows, truncate_body=0):
+    if not rows:
+        print("(no rows)")
+        return
+    for r in rows:
+        row = dict(r)
+        if truncate_body and row.get("effective_body"):
+            body = str(row["effective_body"])
+            if len(body) > truncate_body:
+                row["effective_body"] = body[:truncate_body] + "..."
+            else:
+                row["effective_body"] = body
+        print(json.dumps(row, default=str, ensure_ascii=False))
+
+
+def cmd_summary(conn):
+    with db_cursor(conn) as cur:
+        cur.execute("SELECT COUNT(*) AS total FROM triage")
+        total = cur.fetchone()["total"]
+        cur.execute(
+            """
+            SELECT triage_label, COUNT(*) AS n
+            FROM triage GROUP BY triage_label ORDER BY n DESC
+            """
+        )
+        labels = []
+        for r in cur.fetchall():
+            labels.append(dict(r))
+        cur.execute("SELECT COUNT(*) AS n FROM triage WHERE cluster_id IS NOT NULL")
+        clustered = cur.fetchone()["n"]
+        cur.execute(
+            "SELECT COUNT(*) AS n FROM triage WHERE is_cluster_representative = TRUE"
+        )
+        reps = cur.fetchone()["n"]
+    print(f"Total triage rows: {total}")
+    print("Labels:", labels)
+    print(f"Rows in duplicate clusters: {clustered}")
+    print(f"Cluster representatives: {reps}")
+
+
+def cmd_top_priority(conn, limit):
+    sql = f"""
+        SELECT {TRIAGE_COLUMNS}
+        FROM triage t
+        WHERE t.priority_score IS NOT NULL
+        ORDER BY t.priority_score DESC
+        LIMIT %s
+    """
+    with db_cursor(conn) as cur:
+        cur.execute(sql, (limit,))
+        rows = []
+        for r in cur.fetchall():
+            rows.append(dict(r))
+        print_rows(rows)
+
+
+def cmd_by_label(conn, label, limit):
+    sql = f"""
+        SELECT {TRIAGE_COLUMNS}, LEFT(t.effective_body, 200) AS body_preview
+        FROM triage t
+        WHERE t.triage_label = %s
+        ORDER BY t.priority_score DESC NULLS LAST
+        LIMIT %s
+    """
+    with db_cursor(conn) as cur:
+        cur.execute(sql, (label, limit))
+        rows = []
+        for r in cur.fetchall():
+            rows.append(dict(r))
+        print_rows(rows)
+
+
+def cmd_by_message(conn, message_id):
+    sql = f"""
+        SELECT {TRIAGE_COLUMNS}, t.effective_body
+        FROM triage t
+        WHERE t.message_id = %s
+    """
+    with db_cursor(conn) as cur:
+        cur.execute(sql, (message_id,))
+        rows = []
+        for r in cur.fetchall():
+            rows.append(dict(r))
+        print_rows(rows, truncate_body=500)
+
+
+def cmd_by_cluster(conn, cluster_id):
+    sql = f"""
+        SELECT {TRIAGE_COLUMNS}, LEFT(t.effective_body, 200) AS body_preview
+        FROM triage t
+        WHERE t.cluster_id = %s
+        ORDER BY t.is_cluster_representative DESC, t.priority_score DESC
+    """
+    with db_cursor(conn) as cur:
+        cur.execute(sql, (cluster_id,))
+        rows = []
+        for r in cur.fetchall():
+            rows.append(dict(r))
+        print_rows(rows)
+
+
+def main():
+    p = argparse.ArgumentParser(description="Query forensic_data triage table")
+    p.add_argument("--summary", action="store_true", help="Counts by label and cluster")
+    p.add_argument("--label", type=str, help="Filter by triage_label")
+    p.add_argument("--message-id", type=int, help="Single message_id")
+    p.add_argument("--cluster", type=str, help="All rows in cluster_id")
+    p.add_argument("--top-priority", type=int, metavar="N", help="Top N by priority_score")
+    p.add_argument("--limit", type=int, default=20, help="Row limit for --label (default 20)")
+    args = p.parse_args()
+
+    if not any([args.summary, args.label, args.message_id, args.cluster, args.top_priority]):
+        p.print_help()
+        return
+
+    conn = get_connection()
+    try:
+        if args.summary:
+            cmd_summary(conn)
+        if args.top_priority:
+            cmd_top_priority(conn, args.top_priority)
+        if args.label:
+            cmd_by_label(conn, args.label, args.limit)
+        if args.message_id is not None:
+            cmd_by_message(conn, args.message_id)
+        if args.cluster:
+            cmd_by_cluster(conn, args.cluster)
+    finally:
+        conn.close()
+
+
+if __name__ == "__main__":
+    main()

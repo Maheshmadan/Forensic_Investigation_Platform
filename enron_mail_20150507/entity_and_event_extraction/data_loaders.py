@@ -1,9 +1,7 @@
 
-from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Any, Optional
 
 import pandas as pd
 import psycopg2.extras
@@ -13,7 +11,7 @@ from .pipeline_helpers import safe_str
 EMAIL_IN_TEXT = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 
 
-def flatten_email_field(value: Any) -> str:
+def flatten_email_field(value):
     """Return first clean email from a header field (handles Python list strings)."""
     if value is None:
         return ""
@@ -45,17 +43,19 @@ def flatten_email_field(value: Any) -> str:
     return clean_email(s)
 
 
-def clean_email(value: Any) -> str:
+def clean_email(value):
     """Extract a single clean email address from messy header/participant strings."""
     s = safe_str(value).lower()
     if not s:
         return ""
     s = s.replace("'", "").replace('"', "").strip("[]")
     m = EMAIL_IN_TEXT.search(s)
-    return m.group(0).lower() if m else ""
+    if m:
+        return m.group(0).lower()
+    return ""
 
 
-def clean_raw_value(value: Any) -> str:
+def clean_raw_value(value):
     """Strip Python list brackets from raw_value (Problem 2 Bug A)."""
     if value is None:
         return ""
@@ -78,10 +78,12 @@ def clean_raw_value(value: Any) -> str:
     if (s.startswith("'") and s.endswith("'")) or (s.startswith('"') and s.endswith('"')):
         s = s[1:-1].strip()
     email = clean_email(s)
-    return email if email else s
+    if email:
+        return email
+    return s
 
 
-def _valid_display_name(name: str, email: str) -> str:
+def _valid_display_name(name, email):
     """Return a human-readable display name, rejecting garbled participant values."""
     name = safe_str(name)
     if not name or name == "\x01" or len(name) < 2:
@@ -94,25 +96,29 @@ def _valid_display_name(name: str, email: str) -> str:
     return name
 
 
-def _df_from_cursor(conn, sql: str, params: tuple | None = None) -> pd.DataFrame:
+def _df_from_cursor(conn, sql, params=None):
     with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
         cur.execute(sql, params)
-        rows = [dict(r) for r in cur.fetchall()]
-    return pd.DataFrame(rows) if rows else pd.DataFrame()
+        rows = []
+        for r in cur.fetchall():
+            rows.append(dict(r))
+    if rows:
+        return pd.DataFrame(rows)
+    return pd.DataFrame()
 
 
-def load_messages_from_db(conn, *, limit: Optional[int] = None) -> pd.DataFrame:
+def load_messages_from_db(conn, *, limit=None):
     if limit:
         return _df_from_cursor(conn, "SELECT * FROM messages ORDER BY message_id LIMIT %s", (limit,))
     return _df_from_cursor(conn, "SELECT * FROM messages ORDER BY message_id")
 
 
-def load_participants_from_db(conn) -> tuple[pd.DataFrame, dict[str, dict[str, str]]]:
+def load_participants_from_db(conn):
     df = _df_from_cursor(conn, "SELECT * FROM participants")
     return df, by_email_from_participants_df(df)
 
 
-def load_message_participants_from_db(conn, message_ids: set[str]) -> pd.DataFrame:
+def load_message_participants_from_db(conn, message_ids):
     if not message_ids:
         return pd.DataFrame(columns=["message_id", "participant_id", "role"])
     return _df_from_cursor(
@@ -122,10 +128,10 @@ def load_message_participants_from_db(conn, message_ids: set[str]) -> pd.DataFra
     )
 
 
-def load_participants(repo_root: Path) -> tuple[pd.DataFrame, dict[str, dict[str, str]]]:
+def load_participants(repo_root):
     path = repo_root / "participants.csv"
     df = pd.read_csv(path, low_memory=False)
-    by_email: dict[str, dict[str, str]] = {}
+    by_email = {}
     for _, row in df.iterrows():
         pid = safe_str(row.get("participant_id"))
         if not pid:
@@ -145,9 +151,9 @@ def load_participants(repo_root: Path) -> tuple[pd.DataFrame, dict[str, dict[str
     return df, by_email
 
 
-def by_email_from_participants_df(df: pd.DataFrame) -> dict[str, dict[str, str]]:
+def by_email_from_participants_df(df):
     """Build email lookup from an in-memory participants dataframe (no CSV)."""
-    by_email: dict[str, dict[str, str]] = {}
+    by_email = {}
     for _, row in df.iterrows():
         pid = safe_str(row.get("participant_id"))
         if not pid:
@@ -164,10 +170,7 @@ def by_email_from_participants_df(df: pd.DataFrame) -> dict[str, dict[str, str]]
     return by_email
 
 
-def load_message_participants(
-    repo_root: Path,
-    message_ids: set[str] | None = None,
-) -> pd.DataFrame:
+def load_message_participants(repo_root, message_ids=None):
     path = repo_root / "message_participants.csv"
     if message_ids is None or len(message_ids) < 50_000:
         df = pd.read_csv(path, low_memory=False)
@@ -179,12 +182,12 @@ def load_message_participants(
         sub = chunk[chunk["message_id"].astype(str).isin(message_ids)]
         if not sub.empty:
             chunks.append(sub)
-    return pd.concat(chunks, ignore_index=True) if chunks else pd.DataFrame(
-        columns=["message_id", "participant_id", "role"]
-    )
+    if chunks:
+        return pd.concat(chunks, ignore_index=True)
+    return pd.DataFrame(columns=["message_id", "participant_id", "role"])
 
 
-def best_email_for_participant(prow: pd.Series) -> str:
+def best_email_for_participant(prow):
     """Pick the cleanest email for a participant row."""
     for col in ("normalized_email", "email_address"):
         email = clean_email(prow.get(col))
@@ -193,7 +196,7 @@ def best_email_for_participant(prow: pd.Series) -> str:
     return ""
 
 
-def _name_tokens(email: str) -> set[str]:
+def _name_tokens(email):
     """Extract meaningful name tokens from an email local part."""
     email = clean_email(email)
     if not email or "@" not in email:
@@ -201,23 +204,25 @@ def _name_tokens(email: str) -> set[str]:
     local = email.split("@", 1)[0]
     local = re.sub(r"[/\\].*", "", local)
     parts = re.split(r"[._+\-]+", local.lower())
-    return {p for p in parts if len(p) >= 4 and p.isalpha()}
+    result = set()
+    for p in parts:
+        if len(p) >= 4 and p.isalpha():
+            result.add(p)
+    return result
 
 
-def build_person_identity_index(
-    by_email: dict[str, dict[str, str]],
-) -> dict[str, str]:
+def build_person_identity_index(by_email):
     """
     Map each email to a canonical person key (participant_id or shared surname token).
     Collapses aliases like vince.j.kaminski@enron.com and vkaminski@aol.com.
     """
     from collections import defaultdict
 
-    index: dict[str, str] = {}
+    index = {}
     for email, info in by_email.items():
         index[email] = info.get("participant_id") or email
 
-    token_groups: dict[str, set[str]] = defaultdict(set)
+    token_groups = defaultdict(set)
     for email in by_email:
         for token in _name_tokens(email):
             token_groups[token].add(email)
@@ -225,8 +230,14 @@ def build_person_identity_index(
     for token, emails in token_groups.items():
         if len(emails) < 2:
             continue
-        enron = [e for e in emails if e.endswith("@enron.com")]
-        canonical_email = enron[0] if enron else sorted(emails)[0]
+        enron = []
+        for e in emails:
+            if e.endswith("@enron.com"):
+                enron.append(e)
+        if enron:
+            canonical_email = enron[0]
+        else:
+            canonical_email = sorted(emails)[0]
         key = by_email.get(canonical_email, {}).get("participant_id") or canonical_email
         for email in emails:
             index[email] = key
@@ -234,12 +245,7 @@ def build_person_identity_index(
     return index
 
 
-def same_person(
-    email_a: str,
-    email_b: str,
-    by_email: dict[str, dict[str, str]],
-    identity_index: dict[str, str] | None = None,
-) -> bool:
+def same_person(email_a, email_b, by_email, identity_index=None):
     """True if both addresses belong to the same person (including aliases)."""
     a = clean_email(email_a)
     b = clean_email(email_b)
@@ -249,18 +255,22 @@ def same_person(
         return True
     if identity_index is None:
         identity_index = build_person_identity_index(by_email)
-    ka = identity_index.get(a) or by_email.get(a, {}).get("participant_id", a)
-    kb = identity_index.get(b) or by_email.get(b, {}).get("participant_id", b)
+    ka = identity_index.get(a)
+    if not ka:
+        ka = by_email.get(a, {}).get("participant_id", a)
+    kb = identity_index.get(b)
+    if not kb:
+        kb = by_email.get(b, {}).get("participant_id", b)
     if ka and kb and ka == kb:
         return True
     shared = _name_tokens(a) & _name_tokens(b)
-    return bool(shared and any(len(t) >= 5 for t in shared))
+    for t in shared:
+        if len(t) >= 5:
+            return True
+    return False
 
 
-def resolve_person_from_email(
-    email: str,
-    by_email: dict[str, dict[str, str]],
-) -> tuple[str, str | None]:
+def resolve_person_from_email(email, by_email):
     """
     Returns (normalized_value, participant_id).
     If no participant match, normalized_value = email as-is (never mangle).
@@ -275,18 +285,18 @@ def resolve_person_from_email(
 
 
 def header_entities_for_message(
-    message_id: str,
-    thread_id: str,
-    msg_participants: pd.DataFrame,
-    participants_df: pd.DataFrame,
-    by_email: dict[str, dict[str, str]],
+    message_id,
+    thread_id,
+    msg_participants,
+    participants_df,
+    by_email,
     id_gen,
-    extracted_at: str,
-) -> list[dict[str, Any]]:
+    extracted_at,
+):
     """Header-sourced Person entities via message_participants join."""
-    rows: list[dict[str, Any]] = []
+    rows = []
     sub = msg_participants[msg_participants["message_id"].astype(str) == message_id]
-    seen: set[str] = set()
+    seen = set()
 
     for _, mp in sub.iterrows():
         pid = safe_str(mp.get("participant_id"))

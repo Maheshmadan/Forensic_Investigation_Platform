@@ -61,7 +61,7 @@ services:
       - ./threads.csv:/app/threads.csv:ro
       - ./message_participants.csv:/app/message_participants.csv:ro
     command: >
-      sh -c "python bootstrap.py --schema &&
+      sh -c "python utils/bootstrap.py --schema &&
              uvicorn server:app --host 0.0.0.0 --port 8000"
 
 volumes:

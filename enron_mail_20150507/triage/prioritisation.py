@@ -1,22 +1,19 @@
 
-from __future__ import annotations
-
 import logging
 import math
 import re
 from collections import defaultdict
 from datetime import datetime
-from typing import Any
 
 import pandas as pd
 
 from triage_db import db_cursor, ensure_triage_table, get_connection, load_config
-from effective_body import load_participant_fields_lookup
+from triage.effective_body import load_participant_fields_lookup
 
 log = logging.getLogger(__name__)
 
 
-def _parse_date(val: Any) -> datetime | None:
+def _parse_date(val):
     if val is None:
         return None
     try:
@@ -28,13 +25,13 @@ def _parse_date(val: Any) -> datetime | None:
         return None
 
 
-def _to_utc_naive(dt: datetime) -> datetime:
+def _to_utc_naive(dt):
     if dt.tzinfo is not None:
         return dt.replace(tzinfo=None)
     return dt
 
 
-def _keyword_pattern(keyword: str) -> re.Pattern[str] | None:
+def _keyword_pattern(keyword):
     k = keyword.strip().lower()
     if not k:
         return None
@@ -43,7 +40,7 @@ def _keyword_pattern(keyword: str) -> re.Pattern[str] | None:
     return re.compile(r"\b" + re.escape(k) + r"\b", re.IGNORECASE)
 
 
-def keyword_score(text: str, keywords: list[str], min_len: int) -> float:
+def keyword_score(text, keywords, min_len):
     """Word-boundary / phrase matching only (avoids SPE-in-respect false positives)."""
     if not text or not keywords:
         return 0.0
@@ -56,14 +53,14 @@ def keyword_score(text: str, keywords: list[str], min_len: int) -> float:
         pat = _keyword_pattern(kw)
         if pat is None:
             continue
-        hits += len(pat.findall(text))
+        hits = hits + len(pat.findall(text))
     if hits == 0:
         return 0.0
     density = hits / word_count
     return min(1.0, math.sqrt(density * 50))
 
 
-def key_person_flag(participant: dict[str, str], key_persons: list[str]) -> int:
+def key_person_flag(participant, key_persons):
     if not key_persons:
         return 0
     hay = " ".join(
@@ -81,12 +78,7 @@ def key_person_flag(participant: dict[str, str], key_persons: list[str]) -> int:
     return 0
 
 
-def time_proximity_score(
-    msg_date: datetime | None,
-    start: datetime,
-    end: datetime,
-    sigma_days: float,
-) -> float:
+def time_proximity_score(msg_date, start, end, sigma_days):
     if msg_date is None:
         return 0.0
     msg_date = _to_utc_naive(msg_date)
@@ -99,9 +91,9 @@ def time_proximity_score(
     return float(math.exp(-0.5 * (delta_days / sigma_days) ** 2))
 
 
-def build_sender_daily_counts(rows: list[dict]) -> dict[int, dict[str, int]]:
+def build_sender_daily_counts(rows):
     """sender_id -> date_str -> count"""
-    counts: dict[int, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    counts = defaultdict(lambda: defaultdict(int))
     for r in rows:
         sid = r.get("sender_id")
         dt = _parse_date(r.get("date_utc"))
@@ -113,13 +105,13 @@ def build_sender_daily_counts(rows: list[dict]) -> dict[int, dict[str, int]]:
 
 
 def frequency_anomaly_score(
-    sender_id: int | None,
-    msg_date: datetime | None,
-    daily_counts: dict[int, dict[str, int]],
-    z_cap: float,
-    min_baseline_emails: int = 5,
-    min_active_days: int = 7,
-) -> float:
+    sender_id,
+    msg_date,
+    daily_counts,
+    z_cap,
+    min_baseline_emails=5,
+    min_active_days=7,
+):
     if sender_id is None or msg_date is None:
         return 0.0
 
@@ -159,7 +151,10 @@ def frequency_anomaly_score(
     if baseline_daily_avg <= 0:
         return 0.0
 
-    var = sum((v - baseline_daily_avg) ** 2 for v in values) / len(values)
+    var = 0.0
+    for v in values:
+        var = var + (v - baseline_daily_avg) ** 2
+    var = var / len(values)
     std = math.sqrt(var)
 
     if std < 1e-6:
@@ -176,11 +171,7 @@ def frequency_anomaly_score(
     return min(1.0, z / z_cap)
 
 
-def combine_priority(
-    scores: dict[str, float],
-    method: str,
-    weights: dict[str, float],
-) -> float:
+def combine_priority(scores, method, weights):
     ks = scores.get("keyword_score", 0.0)
     kp = float(scores.get("key_person_flag", 0))
     tp = scores.get("time_proximity_score", 0.0)
@@ -188,7 +179,10 @@ def combine_priority(
 
     if method == "geometric_mean":
         parts = [max(ks, 1e-6), max(kp, 1e-6) if kp else 1e-6, max(tp, 1e-6), max(fa, 1e-6)]
-        return float(math.exp(sum(math.log(p) for p in parts) / len(parts)))
+        log_sum = 0.0
+        for p in parts:
+            log_sum = log_sum + math.log(p)
+        return float(math.exp(log_sum / len(parts)))
 
     w = weights
     total_w = sum(w.values()) or 1.0
@@ -200,31 +194,36 @@ def combine_priority(
     ) / total_w
 
 
-def fetch_triage_batch(conn, message_ids: list[str] | None = None) -> list[dict]:
+def fetch_triage_batch(conn, message_ids=None):
     sql = """
         SELECT t.message_id, t.thread_id, t.effective_body,
                m.date_utc, m.sender_id
         FROM triage t
         JOIN messages m ON m.message_id = t.message_id_int
     """
-    params: tuple = ()
+    params = ()
     if message_ids:
         sql += " WHERE t.message_id = ANY(%s)"
         params = (message_ids,)
     with db_cursor(conn) as cur:
         cur.execute(sql, params)
-        return [dict(r) for r in cur.fetchall()]
+        rows = []
+        for r in cur.fetchall():
+            rows.append(dict(r))
+        return rows
 
 
 def run_prioritisation(
     conn,
-    cfg: dict | None = None,
-    message_ids: list[str] | None = None,
-    participant_lookup: dict[str, dict[str, str]] | None = None,
-) -> int:
-    cfg = cfg or load_config()
+    cfg=None,
+    message_ids=None,
+    participant_lookup=None,
+):
+    if cfg is None:
+        cfg = load_config()
     ensure_triage_table(conn)
-    participant_lookup = participant_lookup or load_participant_fields_lookup(cfg)
+    if participant_lookup is None:
+        participant_lookup = load_participant_fields_lookup(cfg)
 
     keywords = cfg.get("allegation_keywords", [])
     key_persons = cfg.get("key_persons", [])
@@ -253,16 +252,21 @@ def run_prioritisation(
             FROM messages
             """
         )
-        all_msgs = [dict(r) for r in cur.fetchall()]
+        all_msgs = []
+        for r in cur.fetchall():
+            all_msgs.append(dict(r))
     daily_counts = build_sender_daily_counts(all_msgs)
 
-    updates: list[tuple] = []
+    updates = []
     for r in rows:
         mid = r["message_id"]
         body = r.get("effective_body") or ""
         part = participant_lookup.get(mid, {})
         subject = part.get("subject") or ""
-        text_for_keywords = f"{subject}\n{body}".strip() if subject else body
+        if subject:
+            text_for_keywords = f"{subject}\n{body}".strip()
+        else:
+            text_for_keywords = body
         ks = keyword_score(text_for_keywords, keywords, min_len)
         kp = key_person_flag(participant_lookup.get(mid, {}), key_persons)
         dt = _parse_date(r.get("date_utc"))
@@ -305,7 +309,7 @@ def run_prioritisation(
     return len(updates)
 
 
-def main(message_ids: list[int] | None = None) -> int:
+def main(message_ids=None):
     conn = get_connection()
     try:
         return run_prioritisation(conn, message_ids=message_ids)
@@ -324,7 +328,9 @@ if __name__ == "__main__":
         conn = get_connection()
         with db_cursor(conn) as cur:
             cur.execute("SELECT message_id FROM triage ORDER BY message_id LIMIT %s", (args.limit,))
-            ids = [r["message_id"] for r in cur.fetchall()]
+            ids = []
+            for r in cur.fetchall():
+                ids.append(r["message_id"])
         conn.close()
     n = main(ids)
     print(f"Prioritised {n} messages")

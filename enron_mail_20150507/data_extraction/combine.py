@@ -1,13 +1,10 @@
 #### Merge normalized email + chat into unified message_table rows.
 
 
-from __future__ import annotations
-from typing import TYPE_CHECKING, Optional
+import re
+
 import pandas as pd
 from data_extraction.data_normalization import OUTPUT_COLUMNS
-if TYPE_CHECKING:
-    from ingest.id_allocator import IdAllocator
-import re  # noqa: E402
 
 
 def extract_email(val):
@@ -17,52 +14,83 @@ def extract_email(val):
     if match:
         return match.group(1).strip().lower()
     val = str(val).strip().lower()
-    return val if "@" in val else None
+    if "@" in val:
+        return val
+    return None
 
 
 def split_addresses(val):
     if pd.isna(val) or not str(val).strip():
         return []
-    return [a.strip() for a in re.split(r"[,;]", str(val)) if a.strip()]
+    parts = re.split(r"[,;]", str(val))
+    out = []
+    for a in parts:
+        a = a.strip()
+        if a:
+            out.append(a)
+    return out
 
 
 def most_common(series):
     counts = series.dropna().value_counts()
-    return counts.index[0] if not counts.empty else None
+    if counts.empty:
+        return None
+    return counts.index[0]
 
 
 def join_unique(series, sep="|"):
-    vals = sorted({str(v) for v in series.dropna() if str(v).strip()})
-    return sep.join(vals) if vals else None
+    vals = set()
+    for v in series.dropna():
+        s = str(v).strip()
+        if s:
+            vals.add(s)
+    if not vals:
+        return None
+    sorted_vals = sorted(vals)
+    return sep.join(sorted_vals)
 
 
 def collect_list(series):
-    return sorted({str(v) for v in series.dropna() if str(v).strip()}) or None
+    vals = set()
+    for v in series.dropna():
+        s = str(v).strip()
+        if s:
+            vals.add(s)
+    if not vals:
+        return None
+    return sorted(vals)
 
 
-def make_email_to_pid_map(participant_df: pd.DataFrame) -> dict:
-    return dict(
-        zip(
-            participant_df["email_address"].str.lower().str.strip(),
-            participant_df["participant_id"],
-        )
-    )
+def make_email_to_pid_map(participant_df):
+    out = {}
+    emails = participant_df["email_address"].str.lower().str.strip()
+    pids = participant_df["participant_id"]
+    for email, pid in zip(emails, pids):
+        out[email] = pid
+    return out
 
 
-def resolve_participant_ids(row, email_to_pid: dict) -> list:
+def resolve_participant_ids(row, email_to_pid):
     emails = set()
     from_email = extract_email(row.get("from"))
     if from_email:
         emails.add(from_email)
     for field in ("to", "cc", "bcc"):
         for raw in split_addresses(row.get(field)):
-            e = extract_email(raw) or (raw.lower() if "@" in raw else None)
+            e = extract_email(raw)
+            if not e:
+                if "@" in raw:
+                    e = raw.lower()
             if e:
                 emails.add(e)
-    return sorted({email_to_pid[e] for e in emails if e in email_to_pid})
+    pid_list = []
+    for e in emails:
+        if e in email_to_pid:
+            pid_list.append(email_to_pid[e])
+    return sorted(set(pid_list))
 
 
-def build_thread_table(df: pd.DataFrame, participant_df: pd.DataFrame) -> pd.DataFrame:
+def build_thread_table(df, participant_df):
     """Legacy thread table for old extraction schema (conversation_id, email_subject)."""
     email_to_pid = make_email_to_pid_map(participant_df)
     df = df.copy()
@@ -70,18 +98,34 @@ def build_thread_table(df: pd.DataFrame, participant_df: pd.DataFrame) -> pd.Dat
     df["date"] = pd.to_datetime(df["date"], errors="coerce")
 
     def agg_conversation(grp):
-        all_pids = sorted({pid for pid_list in grp["_pids"] for pid in (pid_list or [])})
-        has_fwd = bool(grp["has_forward"].astype(str).str.lower().isin({"true", "1", "yes"}).any())
+        all_pids = set()
+        for pid_list in grp["_pids"]:
+            if pid_list:
+                for pid in pid_list:
+                    all_pids.add(pid)
+        all_pids_sorted = sorted(all_pids) if all_pids else None
+
+        has_fwd = False
+        fwd_col = grp["has_forward"].astype(str).str.lower()
+        for val in fwd_col:
+            if val in ("true", "1", "yes"):
+                has_fwd = True
+                break
+
+        thread_depth = None
+        if "thread_depth" in grp:
+            thread_depth = grp["thread_depth"].max()
+
         return pd.Series(
             {
                 "thread_key": most_common(grp["thread_key"]),
                 "subject": most_common(grp["email_subject"]),
                 "normalized_subject": most_common(grp["normalized_subject"]),
                 "message_count": len(grp),
-                "thread_depth": grp["thread_depth"].max() if "thread_depth" in grp else None,
+                "thread_depth": thread_depth,
                 "first_message_timestamp": grp["date"].min(),
                 "last_message_timestamp": grp["date"].max(),
-                "participant_ids": all_pids if all_pids else None,
+                "participant_ids": all_pids_sorted,
                 "source_type": join_unique(grp["source"]),
                 "mailbox_owner": join_unique(grp["mailbox_owner"]),
                 "has_forward": has_fwd,
@@ -91,38 +135,46 @@ def build_thread_table(df: pd.DataFrame, participant_df: pd.DataFrame) -> pd.Dat
         )
 
     thread_df = df.groupby("conversation_id", sort=False).apply(agg_conversation).reset_index()
-    thread_df.insert(0, "thread_id", [f"THREAD_{i + 1:06d}" for i in range(len(thread_df))])
-    return thread_df[
-        [
-            "thread_id",
-            "thread_key",
-            "conversation_id",
-            "subject",
-            "normalized_subject",
-            "message_count",
-            "thread_depth",
-            "first_message_timestamp",
-            "last_message_timestamp",
-            "participant_ids",
-            "source_type",
-            "mailbox_owner",
-            "has_forward",
-            "thread_chain",
-            "attachment_ids",
-        ]
+    thread_ids = []
+    for i in range(len(thread_df)):
+        thread_ids.append("THREAD_{:06d}".format(i + 1))
+    thread_df.insert(0, "thread_id", thread_ids)
+    col_order = [
+        "thread_id",
+        "thread_key",
+        "conversation_id",
+        "subject",
+        "normalized_subject",
+        "message_count",
+        "thread_depth",
+        "first_message_timestamp",
+        "last_message_timestamp",
+        "participant_ids",
+        "source_type",
+        "mailbox_owner",
+        "has_forward",
+        "thread_chain",
+        "attachment_ids",
     ]
+    return thread_df[col_order]
 
 
-def _s(val) -> Optional[str]:
-    if val is None or (isinstance(val, float) and pd.isna(val)):
+def _s(val):
+    if val is None:
+        return None
+    if isinstance(val, float) and pd.isna(val):
         return None
     s = str(val).strip()
-    return s if s and s.lower() not in ("nan", "none") else None
+    if not s:
+        return None
+    if s.lower() in ("nan", "none"):
+        return None
+    return s
 
 
-def chat_dataframe_to_schema(chat_df: pd.DataFrame, alloc: "IdAllocator") -> pd.DataFrame:
+def chat_dataframe_to_schema(chat_df, alloc):
     """Map chats.chat_normalization() output to OUTPUT_COLUMNS with MSG/THR IDs."""
-    rows: list[dict] = []
+    rows = []
     for _, r in chat_df.iterrows():
         sender = _s(r.get("from"))
         to_raw = _s(r.get("to"))
@@ -134,12 +186,22 @@ def chat_dataframe_to_schema(chat_df: pd.DataFrame, alloc: "IdAllocator") -> pd.
             date_utc = ts.isoformat()
         else:
             date_utc = _s(ts)
-        members = sorted({m for m in [sender, to_raw] if m})
+        members = []
+        for m in [sender, to_raw]:
+            if m:
+                members.append(m)
+        members = sorted(set(members))
         thread_key = "|".join(members)
-        thread_id = alloc.thread_id_for_key(f"chat:{thread_key}")
+        thread_id = alloc.thread_id_for_key("chat:" + thread_key)
         mid = alloc.next_message_id()
-        local = sender.split("@", 1)[0] if sender and "@" in sender else sender
-        sender_name = local.replace(".", " ").replace("_", " ").title() if local else None
+        if sender and "@" in sender:
+            local = sender.split("@", 1)[0]
+        else:
+            local = sender
+        if local:
+            sender_name = local.replace(".", " ").replace("_", " ").title()
+        else:
+            sender_name = None
         rows.append(
             {
                 "message_id": mid,
@@ -180,15 +242,14 @@ def chat_dataframe_to_schema(chat_df: pd.DataFrame, alloc: "IdAllocator") -> pd.
 
 
 def combine_unified_messages(
-    email_df: Optional[pd.DataFrame],
-    chat_df: Optional[pd.DataFrame],
-    alloc: "IdAllocator",
-    *,
-    reassign_email_ids: bool = True,
-) -> pd.DataFrame:
+    email_df,
+    chat_df,
+    alloc,
+    reassign_email_ids=True,
+):
     from ingest.id_allocator import reassign_dataframe_ids
 
-    parts: list[pd.DataFrame] = []
+    parts = []
     if email_df is not None and not email_df.empty:
         email_part = email_df.copy()
         if "source" not in email_part.columns:

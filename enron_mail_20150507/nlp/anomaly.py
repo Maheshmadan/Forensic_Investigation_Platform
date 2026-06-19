@@ -1,14 +1,11 @@
 """Communication anomaly detection (volume spikes, new relationships, off-hours)."""
 
-from __future__ import annotations
-
 import math
-from typing import Any
 
 import pandas as pd
 
 
-def _table_exists(conn, name: str) -> bool:
+def _table_exists(conn, name):
     sql = """
         SELECT EXISTS (
             SELECT 1 FROM information_schema.tables
@@ -18,11 +15,11 @@ def _table_exists(conn, name: str) -> bool:
     return bool(pd.read_sql(sql, conn, params=(name,)).iloc[0, 0])
 
 
-def _z_to_confidence(z: float) -> float:
+def _z_to_confidence(z):
     return round(1.0 / (1.0 + math.exp(-(z - 2.0))), 3)
 
 
-def detect_volume_spikes(conn, min_messages: int = 5, has_messages: bool = True) -> list[dict[str, Any]]:
+def detect_volume_spikes(conn, min_messages=5, has_messages=True):
     if has_messages:
         sql_daily = """
             SELECT DATE(date_utc) AS d, COUNT(*) AS cnt
@@ -38,7 +35,7 @@ def detect_volume_spikes(conn, min_messages: int = 5, has_messages: bool = True)
             GROUP BY 1 ORDER BY d
         """
     df = pd.read_sql(sql_daily, conn)
-    spikes: list[dict[str, Any]] = []
+    spikes = []
     if len(df) >= 7:
         rolling = df["cnt"].rolling(7, min_periods=3).mean()
         std = df["cnt"].rolling(7, min_periods=3).std().fillna(1)
@@ -65,8 +62,7 @@ def detect_volume_spikes(conn, min_messages: int = 5, has_messages: bool = True)
     return spikes[:15]
 
 
-def detect_new_relationships(conn, window_days: int = 30, min_interactions: int = 3,
-                             limit: int = 15) -> list[dict[str, Any]]:
+def detect_new_relationships(conn, window_days=30, min_interactions=3, limit=15):
     if not (_table_exists(conn, "messages") and _table_exists(conn, "message_participants")):
         return []
     sql = """
@@ -93,8 +89,11 @@ def detect_new_relationships(conn, window_days: int = 30, min_interactions: int 
         LIMIT %s
     """
     df = pd.read_sql(sql, conn, params=(str(window_days), min_interactions, limit))
-    out: list[dict[str, Any]] = []
-    max_cnt = float(df["cnt"].max()) if not df.empty else 1.0
+    out = []
+    if not df.empty:
+        max_cnt = float(df["cnt"].max())
+    else:
+        max_cnt = 1.0
     for _, r in df.iterrows():
         cnt = int(r["cnt"])
         confidence = round(min(0.99, 0.4 + 0.6 * (cnt / max_cnt)), 3)
@@ -116,8 +115,7 @@ def detect_new_relationships(conn, window_days: int = 30, min_interactions: int 
     return out
 
 
-def detect_behavioral_anomalies(conn, min_messages: int = 20, off_hours_ratio: float = 0.5,
-                                limit: int = 15) -> list[dict[str, Any]]:
+def detect_behavioral_anomalies(conn, min_messages=20, off_hours_ratio=0.5, limit=15):
     if not _table_exists(conn, "messages"):
         return []
     sql = """
@@ -135,11 +133,14 @@ def detect_behavioral_anomalies(conn, min_messages: int = 20, off_hours_ratio: f
         HAVING COUNT(*) >= %s
     """
     df = pd.read_sql(sql, conn, params=(min_messages,))
-    out: list[dict[str, Any]] = []
+    out = []
     for _, r in df.iterrows():
         total = int(r["total"])
         off = int(r["off_hours"])
-        ratio = off / total if total else 0.0
+        if total:
+            ratio = off / total
+        else:
+            ratio = 0.0
         if ratio >= off_hours_ratio:
             out.append({
                 "type": "behavioral_off_hours",
@@ -161,10 +162,10 @@ def detect_behavioral_anomalies(conn, min_messages: int = 20, off_hours_ratio: f
 
 def detect_communication_anomalies(
     conn,
-    min_messages: int = 5,
-    window_days: int = 30,
-    behavioral_min_messages: int = 20,
-) -> dict[str, Any]:
+    min_messages=5,
+    window_days=30,
+    behavioral_min_messages=20,
+):
     has_messages = _table_exists(conn, "messages")
     volume_spikes = detect_volume_spikes(conn, min_messages=min_messages, has_messages=has_messages)
     new_relationships = detect_new_relationships(conn, window_days=window_days)

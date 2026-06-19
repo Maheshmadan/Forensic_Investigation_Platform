@@ -7,8 +7,6 @@ Usage:
   python -m nlp.load_to_db --entities-only
 """
 
-from __future__ import annotations
-
 import argparse
 import json
 import logging
@@ -24,15 +22,16 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from database import get_connection, init_schema, project_root  # noqa: E402
-from schema.message_table import INSERT_SQL, ensure_message_table, row_from_record  # noqa: E402
+from utils.database import get_connection, init_schema, project_root  # noqa: E402
+from database_setup import ensure_message_table  # noqa: E402
+from utils.message_table import INSERT_SQL, row_from_record  # noqa: E402
 
 log = logging.getLogger(__name__)
 
 ENTITY_DATA_DIR = None  # set by entity load tooling or env
 
 
-def entity_data_dir() -> Path:
+def entity_data_dir():
     if ENTITY_DATA_DIR:
         return Path(ENTITY_DATA_DIR)
     env = os.getenv("ENTITY_DATA_DIR", "")
@@ -57,7 +56,9 @@ def _safe_str(val):
     if val is None or (isinstance(val, float) and pd.isna(val)):
         return None
     s = str(val).strip()
-    return s if s and s.lower() not in ("nan", "none", "na") else None
+    if s and s.lower() not in ("nan", "none", "na"):
+        return s
+    return None
 
 
 def _parse_ts(val):
@@ -69,24 +70,26 @@ def _parse_ts(val):
         return None
 
 
-def _event_case_map(events_path: Path, case_events_path: Path | None, evidence_path: Path | None) -> dict[str, str]:
-    case_map: dict[str, str] = {}
+def _event_case_map(events_path, case_events_path, evidence_path):
+    case_map = {}
     if case_events_path and case_events_path.exists():
         ce = pd.read_csv(case_events_path, usecols=["event_id", "case_id"], low_memory=False)
         for _, r in ce.iterrows():
-            eid, cid = _safe_str(r.get("event_id")), _safe_str(r.get("case_id"))
+            eid = _safe_str(r.get("event_id"))
+            cid = _safe_str(r.get("case_id"))
             if eid and cid:
                 case_map[eid] = cid
     if evidence_path and evidence_path.exists():
         ev = pd.read_csv(evidence_path, usecols=["event_id", "case_id"], low_memory=False)
         for _, r in ev.iterrows():
-            eid, cid = _safe_str(r.get("event_id")), _safe_str(r.get("case_id"))
+            eid = _safe_str(r.get("event_id"))
+            cid = _safe_str(r.get("case_id"))
             if eid and cid and eid not in case_map:
                 case_map[eid] = cid
     return case_map
 
 
-def link_events_to_cases(conn) -> int:
+def link_events_to_cases(conn):
     """Set events.case_id from evidence_links where missing."""
     sql = """
         UPDATE events e
@@ -108,14 +111,16 @@ def link_events_to_cases(conn) -> int:
     return n
 
 
-def _parse_msg_int(msg_id: str) -> int | None:
+def _parse_msg_int(msg_id):
     if not msg_id:
         return None
     m = re.search(r"(\d+)$", str(msg_id).strip())
-    return int(m.group(1)) if m else None
+    if m:
+        return int(m.group(1))
+    return None
 
 
-def sync_evidence_messages_from_postgres(conn) -> int:
+def sync_evidence_messages_from_postgres(conn):
     """
     Populate message_table for evidence citations from PostgreSQL messages/participants.
     No CSV reads — uses evidence_links + messages tables only.
@@ -128,7 +133,11 @@ def sync_evidence_messages_from_postgres(conn) -> int:
               AND source_id IS NOT NULL AND source_id <> ''
             """
         )
-        msg_keys = [_safe_str(r[0]) for r in cur.fetchall() if _safe_str(r[0])]
+        msg_keys = []
+        for r in cur.fetchall():
+            key = _safe_str(r[0])
+            if key:
+                msg_keys.append(key)
 
     if not msg_keys:
         return 0
@@ -201,12 +210,12 @@ def sync_evidence_messages_from_postgres(conn) -> int:
     return len(rows_out)
 
 
-def sync_evidence_messages_to_message_table(conn, evidence_path: Path | None = None) -> int:
+def sync_evidence_messages_to_message_table(conn, evidence_path=None):
     """Deprecated alias — always uses PostgreSQL."""
     return sync_evidence_messages_from_postgres(conn)
 
 
-def build_case_events_from_db(conn) -> int:
+def build_case_events_from_db(conn):
     """Populate case_events from events + evidence_links when CSV case_events is absent."""
     sql = """
         INSERT INTO case_events (case_id, event_id, sequence_position, event_timestamp, source_message_id, added_at)
@@ -229,8 +238,9 @@ def build_case_events_from_db(conn) -> int:
     return n
 
 
-def load_entities(conn, path: Path | None = None, chunk_size: int = 10000, max_rows: int | None = None) -> int:
-    path = path or entity_data_dir() / "entities.csv"
+def load_entities(conn, path=None, chunk_size=10000, max_rows=None):
+    if path is None:
+        path = entity_data_dir() / "entities.csv"
     if not path.exists():
         log.warning("No entities.csv at %s", path)
         return 0
@@ -282,8 +292,9 @@ def load_entities(conn, path: Path | None = None, chunk_size: int = 10000, max_r
     return total
 
 
-def load_cases(conn, path: Path | None = None) -> int:
-    path = path or entity_data_dir() / "cases.csv"
+def load_cases(conn, path=None):
+    if path is None:
+        path = entity_data_dir() / "cases.csv"
     if not path.exists():
         log.warning("No cases.csv")
         return 0
@@ -331,13 +342,16 @@ def load_cases(conn, path: Path | None = None) -> int:
 
 def load_events(
     conn,
-    events_path: Path | None = None,
-    case_events_path: Path | None = None,
-    evidence_path: Path | None = None,
-) -> int:
-    events_path = events_path or entity_data_dir() / "events.csv"
-    case_events_path = case_events_path or entity_data_dir() / "case_events.csv"
-    evidence_path = evidence_path or entity_data_dir() / "evidence_links.csv"
+    events_path=None,
+    case_events_path=None,
+    evidence_path=None,
+):
+    if events_path is None:
+        events_path = entity_data_dir() / "events.csv"
+    if case_events_path is None:
+        case_events_path = entity_data_dir() / "case_events.csv"
+    if evidence_path is None:
+        evidence_path = entity_data_dir() / "evidence_links.csv"
     if not events_path.exists():
         return 0
 
@@ -387,8 +401,9 @@ def load_events(
     return total
 
 
-def load_evidence_links(conn, path: Path | None = None) -> int:
-    path = path or entity_data_dir() / "evidence_links.csv"
+def load_evidence_links(conn, path=None):
+    if path is None:
+        path = entity_data_dir() / "evidence_links.csv"
     if not path.exists():
         return 0
 
@@ -401,9 +416,11 @@ def load_evidence_links(conn, path: Path | None = None) -> int:
         msg_id = _safe_str(r.get("message_id"))
         att_id = _safe_str(r.get("attachment_id"))
         if att_id:
-            src_table, src_id = "attachment_table", att_id
+            src_table = "attachment_table"
+            src_id = att_id
         else:
-            src_table, src_id = "message_table", msg_id
+            src_table = "message_table"
+            src_id = msg_id
 
         rows.append((
             eid,
@@ -436,8 +453,9 @@ def load_evidence_links(conn, path: Path | None = None) -> int:
     return len(rows)
 
 
-def load_analyst_notes(conn, path: Path | None = None) -> int:
-    path = path or entity_data_dir() / "analyst_notes.csv"
+def load_analyst_notes(conn, path=None):
+    if path is None:
+        path = entity_data_dir() / "analyst_notes.csv"
     if not path.exists():
         return 0
 
@@ -475,10 +493,11 @@ def load_analyst_notes(conn, path: Path | None = None) -> int:
     return len(rows)
 
 
-def load_message_table_csv(conn, path: Path | None = None, chunk_size: int = 2000) -> int:
-    from schema.message_table import rows_from_dataframe
+def load_message_table_csv(conn, path=None, chunk_size=2000):
+    from utils.message_table import rows_from_dataframe
 
-    path = path or project_root() / "message_table.csv"
+    if path is None:
+        path = project_root() / "message_table.csv"
     if not path.exists():
         log.warning("No message_table.csv - timeline will use messages table only")
         return 0
@@ -499,13 +518,15 @@ def load_message_table_csv(conn, path: Path | None = None, chunk_size: int = 200
     return total
 
 
-def load_attachment_table(conn, path: Path | None = None) -> int:
+def load_attachment_table(conn, path=None):
     from nlp.load_core_tables import load_attachment_table as _load_att
 
-    return _load_att(conn, path=path or ATTACHMENT_INDEX)
+    if path is None:
+        path = ATTACHMENT_INDEX
+    return _load_att(conn, path=path)
 
 
-def load_rag_tables(limit: int | None = None) -> dict[str, int]:
+def load_rag_tables(limit=None):
     """Load CSVs via the RAG query CSV loader."""
     sys.path.insert(0, str(project_root() / "rag"))
     from query import get_conn, load_all_data  # type: ignore
@@ -518,8 +539,11 @@ def load_rag_tables(limit: int | None = None) -> dict[str, int]:
     return {"rag_loaded": 1}
 
 
-def load_all_entity_tables(conn, data_dir: Path | None = None) -> dict[str, int]:
-    d = data_dir or entity_data_dir()
+def load_all_entity_tables(conn, data_dir=None):
+    if data_dir is None:
+        d = entity_data_dir()
+    else:
+        d = data_dir
     counts = {
         "cases": load_cases(conn, d / "cases.csv"),
         "events": load_events(conn, d / "events.csv", d / "case_events.csv", d / "evidence_links.csv"),

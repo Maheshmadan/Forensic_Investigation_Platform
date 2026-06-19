@@ -7,7 +7,6 @@
 
 import argparse
 import sys
-from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
@@ -18,8 +17,16 @@ from tqdm import tqdm
 _ROOT = Path(__file__).resolve().parents[1]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
-from observability.mlflow_manager import get_manager  # noqa: E402
+from observability.tracker import get_tracker  # noqa: E402
 
+from chunking import (
+    MAX_MSGS_PER_CHUNK,
+    TARGET_MAX_TOKENS,
+    TARGET_MIN_TOKENS,
+    approx_tokens,
+    chunk_thread,
+    format_message_block,
+)
 from query import (
     EMBEDDING_MODEL_NAME,
     create_vector_index,
@@ -34,95 +41,7 @@ from query import (
     store_embeddings,
 )
 
-MAX_MSG_PER_CHUNK = 8
-CHUNK_OVERLAP = 2
-SMALL_MAX_TOKENS = 2000
-SMALL_MAX_MSGS = 10
 ENCODE_BATCH = 64
-
-
-def approx_tokens(text):
-    return max(1, len(text) // 4)
-
-
-def format_date(dt):
-    if dt is None:
-        return "unknown"
-    if hasattr(dt, "strftime"):
-        return dt.strftime("%Y-%m-%d %H:%M")
-    return str(dt)[:16]
-
-
-def format_message_block(msg):
-    sender = msg.get("sender_name") or "Unknown"
-    sender_email = msg.get("sender_email") or "unknown"
-    receiver = msg.get("receiver_names") or "Unknown"
-    receiver_email = msg.get("receiver_emails") or "unknown"
-    subject = msg.get("msg_subject") or msg.get("thread_subject") or "(no subject)"
-    body = pick_body(msg.get("clean_body"), msg.get("effective_body"))
-
-    return (
-        f"From: {sender} <{sender_email}>\n"
-        f"To: {receiver} <{receiver_email}>\n"
-        f"Date: {format_date(msg.get('date_utc'))}\n"
-        f"Subject: {subject}\n"
-        f"Body:\n{body}\n"
-        f"---\n"
-    )
-
-
-def chunk_thread(msgs, thread_subject=None):
-    """Token-aware chunking (300-1000 tokens, max 4 messages per chunk)."""
-    from chunking import chunk_thread_optimized
-
-    return chunk_thread_optimized(msgs, thread_subject=thread_subject, pick_body=pick_body)
-
-
-def _chunk_thread_legacy(msgs, thread_subject=None):
-    subj = thread_subject
-    if not subj or str(subj).strip() in ("", "NA", "nan", "None"):
-        subj = msgs[0].get("thread_subject") if msgs else "(no subject)"
-
-    blocks = []
-    for m in msgs:
-        m = dict(m)
-        m["msg_subject"] = m.get("subject") or subj
-        blocks.append({
-            "message_id": m["message_id"],
-            "text": format_message_block(m),
-        })
-
-    header = f"Thread ID: {msgs[0]['thread_id']}\nThread Subject: {subj}\n\n"
-    full = header + "".join(b["text"] for b in blocks)
-    n = len(blocks)
-    tokens = approx_tokens(full)
-
-    if tokens <= SMALL_MAX_TOKENS and n <= SMALL_MAX_MSGS:
-        return [{
-            "chunk_index": 1,
-            "message_ids": [b["message_id"] for b in blocks],
-            "chunk_text": full,
-            "token_count": tokens,
-        }]
-
-    chunks = []
-    step = max(1, MAX_MSG_PER_CHUNK - CHUNK_OVERLAP)
-    idx = 1
-    for start in range(0, n, step):
-        window = blocks[start : start + MAX_MSG_PER_CHUNK]
-        if not window:
-            break
-        text = header + "".join(b["text"] for b in window)
-        chunks.append({
-            "chunk_index": idx,
-            "message_ids": [b["message_id"] for b in window],
-            "chunk_text": text,
-            "token_count": approx_tokens(text),
-        })
-        idx += 1
-        if start + MAX_MSG_PER_CHUNK >= n:
-            break
-    return chunks
 
 
 def load_thread_messages(conn, message_limit=None):
@@ -167,35 +86,38 @@ def load_thread_messages(conn, message_limit=None):
             if message_limit and len(rows) >= message_limit:
                 break
 
-    threads = defaultdict(list)
+    threads = {}
     for r in rows:
-        threads[r["thread_id"]].append(r)
-    return dict(threads)
+        tid = r["thread_id"]
+        if tid not in threads:
+            threads[tid] = []
+        threads[tid].append(r)
+    return threads
 
 
 def analyze_thread_distribution(conn):
     threads = load_thread_messages(conn)
     msg_counts = []
-    token_counts = []
-    rule_a = 0
-    rule_b = 0
+    thread_token_counts = []
+    chunk_token_counts = []
     single = 0
+    multi_chunk_threads = 0
 
     for tid, msgs in threads.items():
         n = len(msgs)
-        full = "".join(format_message_block(m) for m in msgs)
-        tok = approx_tokens(full)
         msg_counts.append(n)
-        token_counts.append(tok)
         if n == 1:
             single += 1
-        if tok <= SMALL_MAX_TOKENS and n <= SMALL_MAX_MSGS:
-            rule_a += 1
-        else:
-            rule_b += 1
+        full = "".join(format_message_block(m, pick_body=pick_body) for m in msgs)
+        thread_token_counts.append(approx_tokens(full))
+        chunks = chunk_thread(msgs, thread_subject=msgs[0].get("thread_subject"), pick_body=pick_body)
+        if len(chunks) > 1:
+            multi_chunk_threads += 1
+        chunk_token_counts.extend(int(c["token_count"]) for c in chunks)
 
     msg_counts = np.array(msg_counts)
-    token_counts = np.array(token_counts)
+    thread_token_counts = np.array(thread_token_counts)
+    chunk_token_counts = np.array(chunk_token_counts) if chunk_token_counts else np.array([0])
 
     print("\n=== Thread Size Distribution (from DB) ===")
     print(f"Threads: {len(threads)}")
@@ -204,23 +126,25 @@ def analyze_thread_distribution(conn):
         f"p90={int(np.percentile(msg_counts, 90))} max={msg_counts.max()}"
     )
     print(
-        f"Tokens/thread: min={token_counts.min()} median={int(np.median(token_counts))} "
-        f"p90={int(np.percentile(token_counts, 90))} max={token_counts.max()}"
+        f"Tokens/thread (raw): min={thread_token_counts.min()} "
+        f"median={int(np.median(thread_token_counts))} "
+        f"p90={int(np.percentile(thread_token_counts, 90))} max={thread_token_counts.max()}"
     )
-    print(f"Rule A (1 chunk): {rule_a}")
-    print(f"Rule B (split): {rule_b}")
     print(f"Single-message threads: {single} ({100*single/len(threads):.1f}%)")
-    print("\nChunking decision:")
-    print("  - One thread = one chunk for ~96% of threads (Rule A)")
-    print("  - Split large threads only (Rule B, max 8 msgs, overlap 2)")
-    print("  - Rule C: single-message threads always embedded alone")
-    print("  - REJECTED: merging multiple unrelated threads into one chunk")
-    print(f"    ({single} single-message threads would lose semantic context)")
+    print(f"Threads split into multiple chunks: {multi_chunk_threads}")
+    print(
+        f"Chunk tokens: min={chunk_token_counts.min()} median={int(np.median(chunk_token_counts))} "
+        f"p90={int(np.percentile(chunk_token_counts, 90))} max={chunk_token_counts.max()}"
+    )
+    print("\nChunking strategy (chunking.py):")
+    print(f"  - Target {TARGET_MIN_TOKENS}–{TARGET_MAX_TOKENS} tokens per chunk")
+    print(f"  - Max {MAX_MSGS_PER_CHUNK} messages per chunk")
+    print("  - Oversized bodies split before packing; undersized neighbors merged when safe")
 
 
 def run_embedding_pipeline(conn, message_limit=None, skip_load=False):
     """Incrementally embed threads (append-only: never delete existing embeddings)."""
-    mgr = get_manager()
+    tracker = get_tracker()
     stats = {
         "threads": 0,
         "threads_embedded": 0,
@@ -232,8 +156,8 @@ def run_embedding_pipeline(conn, message_limit=None, skip_load=False):
         "total_tokens_embedded": 0,
     }
 
-    with mgr.stage("embedding_pipeline", run_type="embedding"):
-        with mgr.stage("text_collection", run_type="embedding"):
+    with tracker.stage("embedding_pipeline", run_type="embedding"):
+        with tracker.stage("text_collection", run_type="embedding"):
             if not skip_load and message_limit is None:
                 print("Loading full dataset into PostgreSQL (append-only)...")
                 load_all_data(conn)
@@ -258,20 +182,19 @@ def run_embedding_pipeline(conn, message_limit=None, skip_load=False):
         stats["threads_embedded"] = len(new_threads)
         stats["threads_skipped"] = skipped_threads
 
-        with mgr.stage("chunk_creation", run_type="embedding") as m:
+        with tracker.stage("chunk_creation", run_type="embedding") as m:
             model = SentenceTransformer(EMBEDDING_MODEL_NAME)
             all_chunks = []
             for tid, msgs in new_threads.items():
                 subject = msgs[0].get("thread_subject") if msgs else None
-                chunks = chunk_thread(msgs, thread_subject=subject)
+                chunks = chunk_thread(msgs, thread_subject=subject, pick_body=pick_body)
                 for ch in chunks:
                     all_chunks.append((tid, ch))
             stats["chunk_count"] = len(all_chunks)
             stats["total_tokens_embedded"] = sum(ch["token_count"] for _, ch in all_chunks)
             m["chunk_count"] = float(len(all_chunks))
-            m["chunk_creation_time"] = float(m.get("duration_sec", 0))
 
-        with mgr.stage("embedding_api", run_type="embedding") as m:
+        with tracker.stage("embedding_api", run_type="embedding") as m:
             for i in tqdm(range(0, len(all_chunks), ENCODE_BATCH), desc="Embedding batches"):
                 batch = all_chunks[i : i + ENCODE_BATCH]
                 texts = [ch["chunk_text"] for _, ch in batch]
@@ -288,20 +211,19 @@ def run_embedding_pipeline(conn, message_limit=None, skip_load=False):
                             str(vectors[j].tolist()),
                             EMBEDDING_MODEL_NAME,
                         ))
-                    with mgr.database_op("insert_embeddings"):
+                    with tracker.database_op("insert_embeddings"):
                         store_embeddings(conn, rows)
                     stats["chunks"] += len(rows)
                     stats["stored"] += len(rows)
                 except Exception as e:
                     stats["failures"] += len(batch)
                     print(f"Batch failed at offset {i}: {e}")
-            m["embedding_api_time"] = float(m.get("duration_sec", 0))
             m["embeddings_created"] = float(stats["stored"])
 
-        with mgr.stage("database_write", run_type="embedding"):
+        with tracker.stage("database_write", run_type="embedding"):
             create_vector_index(conn)
 
-    mgr._log_metrics({k: float(v) for k, v in stats.items() if isinstance(v, (int, float))})
+    tracker._log_metrics({k: float(v) for k, v in stats.items() if isinstance(v, (int, float))})
     print(
         f"\nDone. threads={stats['threads']} embedded={stats['threads_embedded']} "
         f"skipped={stats['threads_skipped']} chunks={stats['chunks']} "

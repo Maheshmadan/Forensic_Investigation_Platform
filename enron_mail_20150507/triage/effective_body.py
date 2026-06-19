@@ -1,33 +1,47 @@
 
-from __future__ import annotations
-
 import csv
 import logging
+import re
 import sys
 from pathlib import Path
-from typing import Any, Iterator
+
 import psycopg2.extras
 
 from triage_db import db_cursor, effective_body_csv_path, ensure_triage_table, get_connection, load_config
-from ids import normalize_csv_id, parse_int_id
+
 log = logging.getLogger(__name__)
 
 csv.field_size_limit(min(sys.maxsize, 2**27))
 CSV_ENCODING = "utf-8"
 
 
-def _has_text(val: Any) -> bool:
+def normalize_csv_id(val):
+    if val is None:
+        return None
+    s = str(val).strip()
+    if not s or s.lower() in ("na", "nan", "none"):
+        return None
+    return s
+
+
+def parse_int_id(val):
+    s = normalize_csv_id(val)
+    if not s:
+        return None
+    m = re.search(r"(\d+)$", s)
+    if m:
+        return int(m.group(1))
+    return None
+
+
+def _has_text(val):
     if val is None:
         return False
     s = str(val).strip()
     return bool(s) and s.lower() not in ("na", "nan", "none", "")
 
 
-def compute_effective_body_row(
-    clean_body: Any,
-    raw_body_combined: Any,
-    prev_clean_body: str | None,
-) -> tuple[str, str | None]:
+def compute_effective_body_row(clean_body, raw_body_combined, prev_clean_body):
     if _has_text(clean_body):
         return str(clean_body).strip(), "clean_body"
     if _has_text(raw_body_combined):
@@ -37,12 +51,7 @@ def compute_effective_body_row(
     return "", None
 
 
-def iter_csv_messages(
-    path: Path,
-    *,
-    filter_csv_message_ids: set[str] | None = None,
-    limit: int | None = None,
-) -> Iterator[dict[str, Any]]:
+def iter_csv_messages(path, filter_csv_message_ids=None, limit=None):
     """Yield one dict per CSV row with normalized source IDs."""
     count = 0
     with path.open(newline="", encoding=CSV_ENCODING, errors="replace") as fh:
@@ -74,17 +83,17 @@ def iter_csv_messages(
                 return
 
 
-def load_messages_db_lookup(conn, message_id_ints: set[int] | None = None) -> dict[int, dict]:
+def load_messages_db_lookup(conn, message_id_ints=None):
     sql = """
         SELECT message_id, thread_id, date_utc, sender_id, clean_body,
                effective_body, body_source, source_message_id, subject
         FROM messages
     """
-    params: tuple = ()
+    params = ()
     if message_id_ints:
         sql += " WHERE message_id = ANY(%s)"
         params = (list(message_id_ints),)
-    out: dict[int, dict] = {}
+    out = {}
     with db_cursor(conn) as cur:
         cur.execute(sql, params)
         for r in cur.fetchall():
@@ -92,13 +101,9 @@ def load_messages_db_lookup(conn, message_id_ints: set[int] | None = None) -> di
     return out
 
 
-def participant_fields_lookup_from_dataframe(
-    df,
-    *,
-    filter_message_ids: set[str] | None = None,
-) -> dict[str, dict[str, str]]:
+def participant_fields_lookup_from_dataframe(df, filter_message_ids=None):
     """Build key-person lookup from in-memory message/effective_body rows (ingest API path)."""
-    lookup: dict[str, dict[str, str]] = {}
+    lookup = {}
     if df is None or getattr(df, "empty", True):
         return lookup
     for _, raw in df.iterrows():
@@ -118,11 +123,10 @@ def participant_fields_lookup_from_dataframe(
 
 
 def load_participant_fields_lookup(
-    cfg: dict | None = None,
-    filter_csv_message_ids: set[str] | None = None,
-    *,
+    cfg=None,
+    filter_csv_message_ids=None,
     message_df=None,
-) -> dict[str, dict[str, str]]:
+):
     """message_id (TEXT) -> sender/receiver fields for key-person checks."""
     if message_df is not None:
         return participant_fields_lookup_from_dataframe(
@@ -134,7 +138,7 @@ def load_participant_fields_lookup(
         log.warning("effective_body.csv missing at %s; returning empty participant lookup", path)
         return {}
 
-    lookup: dict[str, dict[str, str]] = {}
+    lookup = {}
     with path.open(newline="", encoding=CSV_ENCODING, errors="replace") as fh:
         reader = csv.DictReader(fh)
         for raw in reader:
@@ -155,12 +159,11 @@ def load_participant_fields_lookup(
 
 def seed_triage_rows(
     conn,
-    cfg: dict | None = None,
-    *,
-    filter_csv_message_ids: set[str] | None = None,
-    csv_limit: int | None = None,
-    only_message_id_ints: set[int] | None = None,
-) -> int:
+    cfg=None,
+    filter_csv_message_ids=None,
+    csv_limit=None,
+    only_message_id_ints=None,
+):
     """
     Insert triage rows using CSV message_id / thread_id (TEXT), not auto-increment integers.
     """
@@ -168,8 +171,8 @@ def seed_triage_rows(
     path = effective_body_csv_path(cfg)
     db_msgs = load_messages_db_lookup(conn, only_message_id_ints)
 
-    prev_clean_by_thread: dict[str, str | None] = {}
-    inserts: list[tuple] = []
+    prev_clean_by_thread = {}
+    inserts = []
 
     for row in iter_csv_messages(
         path,
@@ -241,10 +244,11 @@ def seed_triage_rows(
     return len(inserts)
 
 
-def validate_triage_ids(conn, cfg: dict | None = None) -> bool:
+def validate_triage_ids(conn, cfg=None):
     from triage_db import _triage_pk_is_text, print_triage_schema
 
-    cfg = cfg or load_config()
+    if cfg is None:
+        cfg = load_config()
     print("--- Check 1: triage schema ---")
     print_triage_schema(conn)
     if not _triage_pk_is_text(conn):
@@ -255,7 +259,9 @@ def validate_triage_ids(conn, cfg: dict | None = None) -> bool:
         cur.execute(
             "SELECT message_id, thread_id, source_message_id FROM triage LIMIT 5"
         )
-        sample = [dict(r) for r in cur.fetchall()]
+        sample = []
+        for r in cur.fetchall():
+            sample.append(dict(r))
     print("--- Check 2: first 5 IDs ---")
     for r in sample:
         print(f"  {r}")
